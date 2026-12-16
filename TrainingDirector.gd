@@ -40,6 +40,7 @@ var _plan_atker = null
 var _plan_hit_times := -1
 var _plan_dir := Vector2.ZERO
 var _plan_ready := false
+var _attack_done := false
 
 
 func _ready() -> void:
@@ -84,6 +85,7 @@ func reset_for_round() -> void:
 	_plan_hit_times = -1
 	_plan_dir = Vector2.ZERO
 	_plan_ready = false
+	_attack_done = false
 
 
 func tick(_delta: float) -> void:
@@ -98,6 +100,11 @@ func tick(_delta: float) -> void:
 		return
 
 	_update_defend(ball)
+
+	# 原版 AI 触球后会在空中下冲快速落地，这里一并保留。
+	for p in opponents:
+		if is_instance_valid(p) and p.is_hit and not p.is_on_floor() and p.can_dash:
+			p.dash(Vector2(0.0, 1.0))
 
 	# 我方刚触过球、但发球阶段 atker_setter 还在等一帧同步 belonging：
 	# 这期间绝不能再让第二个人去触球（否则会出现多人抢着空摘、接发混乱）。
@@ -371,20 +378,32 @@ func _do_set(ball) -> void:
 		_move_to(_attacker, _attack_x, true)
 	_move_others_home([_setter, _attacker, _receiver])
 
+	# 空摘：二传起跳（必要时空中冲刺再拔高）在更高击球点传球，
+	# 对应高质量对局里二传触球点 y 约 -200~-270、二传峰值 450~570。
+	if _setter != null and is_instance_valid(_setter):
+		var set_above: float = float(_setter.global_position.y) - float(ball.global_position.y)
+		if _setter.is_on_floor():
+			if absf(float(_setter.global_position.x) - float(ball.global_position.x)) < 260.0 \
+					and bool(ball.force_arr.is_empty()) and float(ball.velocity.y) > -40.0 \
+					and set_above > 120.0 and set_above < 560.0 and _setter.jump_cd:
+				_setter.jump(float(_setter.jump_force) * clampf(set_above / 420.0, 0.45, 1.0))
+
 	if _setter.is_in_atk_area and _setter.is_ball_in_area and not _setter.is_hit and not _setter.is_dig_cd \
 			and absf(float(ball.global_position.x) - float(_setter.global_position.x)) <= 60.0:
 		_second_touch(ball)
 
 
 func _second_touch(ball) -> void:
+	_attack_done = false
 	var target_x: float = _attack_x
 	if _attacker != null and is_instance_valid(_attacker):
 		# 让球落到攻手附近，而不是让攻手追着球跑
 		target_x = _clamp_own(_attacker.global_position.x, 80.0, 620.0)
+	var _t0: int = Time.get_ticks_usec()
 	var res: Dictionary = _traj.solve_custom_dig(
 		ball.global_position, ball.velocity, ball.shooter != null,
 		float(_setter.final_set_force), team_dir, target_x,
-		{"desired_peak": 460.0, "min_peak": 320.0, "max_time": 2.8, "min_x": 60.0, "max_x": 800.0}
+		{"desired_peak": 540.0, "min_peak": 380.0, "max_time": 2.9, "min_x": 60.0, "max_x": 800.0}
 	)
 	if bool(res.get("ok", false)):
 		var dir: Vector2 = res["dir"]
@@ -398,7 +417,7 @@ func _second_touch(ball) -> void:
 	_attack_x = target_x
 	emit_signal("touch_issued", _setter, "set", res)
 	if _debug:
-		print("[BT-Director] set ", _setter.player_name, " target=", target_x, " res=", res)
+		print("[BT-Director] set ", _setter.player_name, " pos=", _setter.global_position, " ball=", ball.global_position, " target=", target_x, " us=", Time.get_ticks_usec() - _t0, " res=", res)
 
 
 func _choose_emergency_setter(last_toucher) -> void:
@@ -475,6 +494,8 @@ func _choose_attacker_avoiding(exclude: Array) -> void:
 
 
 func _do_attack(ball) -> void:
+	if _attack_done:
+		return
 	var last_toucher = ball.atker
 	if _attacker == null or not is_instance_valid(_attacker) or _attacker == last_toucher or _attacker == _setter or _attacker.is_hit:
 		_choose_attacker(last_toucher)
@@ -504,6 +525,9 @@ func _do_attack(ball) -> void:
 			attacker.jump(attacker.jump_force * factor)
 	else:
 		_move_to(attacker, stand_x, false)
+		# 二段跳（空中上冲）够到更高击球点，和原版 AI high_atk 一样。
+		if attacker.can_dash and ball_above > 50.0 and float(ball.velocity.y) > -80.0:
+			attacker.dash(Vector2(0.0, -1.0))
 
 	# 扣球方案提前算好（球还在上升/刚过高点时），出手帧只发指令，
 	# 不在可扣到的瞬间跑耗时解算，避免手机卡顿导致挥空。
@@ -529,27 +553,37 @@ func _do_attack(ball) -> void:
 			if _debug:
 				print("[BT-Director] attack fallback NORMAL pos=", attacker.global_position, " ball=", ball.global_position)
 			attacker.atk_rpc(ATK_NORMAL)
+		# 一次扣球只消费一次方案；下一轮即使还是同一个二传/攻手也要重新预演。
+		_plan_ready = false
+		_plan_dir = Vector2.ZERO
+		_attack_done = true
 
 
 func _compute_attack_plan(attacker, ball) -> void:
+	var _t0: int = Time.get_ticks_usec()
 	var blocking: bool = _trainee_blocking(ball)
 	var trainee_x: float = float(trainee.global_position.x)
 	var desired: float = _desired_target_x(trainee_x)
+	var targets: Array = []
 	if blocking:
-		# 你正在起跳拦网：别把球往拦网手上打，往深区偏一点。
-		desired = _clamp_player_side(desired + side * 120.0, 70.0, 860.0)
-	# 首选按落点偏好；若该落点在你附近无法满足可弹反条件，再试一次贴近你的落点。
-	var targets: Array = [desired]
-	var near_you: float = _clamp_player_side(trainee_x + side * 40.0, 70.0, 860.0)
-	if absf(near_you - desired) > 30.0:
-		targets.append(near_you)
+		# 你在网前起跳拦网时，参考高质量回放里 XLightGod 的处理：
+		# 落点往深区、避开拦网手；二传仍然起跳空摘，不失配成保护。
+		desired = _clamp_player_side(desired - side * 150.0, 70.0, 780.0)
+		targets.append(desired)
+		targets.append(_clamp_player_side(desired - side * 120.0, 70.0, 820.0))
+	else:
+		targets.append(desired)
+		# 首选按落点偏好；若无法满足可弹反条件，再试一次贴近你的落点。
+		var near_you: float = _clamp_player_side(trainee_x + side * 40.0, 70.0, 860.0)
+		if absf(near_you - desired) > 30.0:
+			targets.append(near_you)
 	for target in targets:
 		var flat_sol: Dictionary = _traj.solve_spike(attacker, ball, target, "flat", _attack_opts("flat"))
-		if bool(flat_sol.get("ok", false)) and _custom_spike_valid(attacker, ball, flat_sol, trainee_x):
+		if bool(flat_sol.get("ok", false)) and _custom_spike_valid(attacker, ball, flat_sol, trainee_x, blocking):
 			_plan_dir = Vector2(flat_sol["dir"])
 			_plan_ready = true
 			if _debug:
-				print("[BT-Director] attack plan target=", target, " dir=", _plan_dir, " blocking=", blocking, " pos=", attacker.global_position, " ball=", ball.global_position)
+				print("[BT-Director] attack plan target=", target, " dir=", _plan_dir, " blocking=", blocking, " pos=", attacker.global_position, " ball=", ball.global_position, " us=", Time.get_ticks_usec() - _t0)
 			return
 
 
@@ -557,15 +591,15 @@ func _attack_opts(style: String) -> Dictionary:
 	var opts := {"duration": 2.4}
 	if style == "flat":
 		if difficulty == "easy":
-			opts["prefer_speed"] = 2400.0
+			opts["prefer_speed"] = 2200.0
 			opts["time_weight"] = 1.2
 			opts["want_angle"] = 8.0
 		elif difficulty == "normal":
-			opts["prefer_speed"] = 2700.0
+			opts["prefer_speed"] = 2400.0
 			opts["time_weight"] = 2.2
 			opts["want_angle"] = 4.0
 		else:
-			opts["prefer_speed"] = 3200.0
+			opts["prefer_speed"] = 2700.0
 			opts["time_weight"] = 4.0
 			opts["want_angle"] = -2.0
 	else:
@@ -576,9 +610,20 @@ func _attack_opts(style: String) -> Dictionary:
 	return opts
 
 
-func _custom_spike_valid(attacker, ball, sol: Dictionary, trainee_x: float) -> bool:
+func _custom_spike_valid(attacker, ball, sol: Dictionary, trainee_x: float, blocking: bool = false) -> bool:
 	if not bool(sol.get("ok", false)):
 		return false
+	if blocking:
+		# 玩家正在拦网时，不要求球飞到他当前位置附近（他在网前跳着），
+		# 只要过网、落在对方界内、球速仍够弹反练习即可。
+		var lx = sol.get("landing_x", NAN)
+		if lx == null or is_nan(float(lx)):
+			return false
+		if bool(sol.get("hit_net", false)):
+			return false
+		if float(lx) * team_dir < 30.0 or absf(float(lx)) > 885.0:
+			return false
+		return float(sol.get("landing_speed", 0.0)) >= 1900.0
 	var samples: Array = sol.get("samples", [])
 	var res: Dictionary = sol.get("res", {})
 	if res.is_empty() or samples.is_empty():
