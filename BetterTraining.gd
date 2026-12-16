@@ -121,6 +121,10 @@ var _waiting_round_reset := false
 var _round_ended_captured := false
 var _last_parry_ms := -100000
 var _prev_swing_playing := false
+var _hint_pred_lx := NAN
+var _hint_pred_counter := 0
+var _helper_pred_lx := NAN
+var _helper_pred_frame := -1
 
 
 # ============================ 生命周期 ============================
@@ -861,11 +865,19 @@ func _tick_helpers(ball) -> void:
 	var active_loose: bool = ball.belonging == _trainee_team and not bool(ball.is_service) \
 		and not bool(ball.disable) and not bool(ball.is_falled) and bool(_trainee.is_hit)
 	if active_loose:
-		var pred = _traj_script.predict_ball(ball)
-		if pred is Dictionary and not pred.is_empty() and not bool(pred.get("hit_net", false)):
-			var lx = pred.get("landing_x", NAN)
-			if lx != null and not is_nan(float(lx)):
-				landing_x = float(lx)
+		var frame: int = Engine.get_physics_frames()
+		if _helper_pred_frame < 0 or frame - _helper_pred_frame >= 3:
+			_helper_pred_frame = frame
+			_helper_pred_lx = NAN
+			var pred = _traj_script.predict_ball(ball)
+			if pred is Dictionary and not pred.is_empty() and not bool(pred.get("hit_net", false)):
+				var lx = pred.get("landing_x", NAN)
+				if lx != null and not is_nan(float(lx)):
+					_helper_pred_lx = float(lx)
+		landing_x = _helper_pred_lx
+	else:
+		_helper_pred_frame = -1
+		_helper_pred_lx = NAN
 	var need_rescue: bool = active_loose and (is_nan(landing_x) or landing_x * ps > 0.0)
 	if need_rescue:
 		var tx: float = landing_x if not is_nan(landing_x) else float(ball.global_position.x)
@@ -899,12 +911,14 @@ func _tick_helpers(ball) -> void:
 func _helper_rescue_dig(helper, ball) -> void:
 	var ps: float = -float(_trainee.team_dir)
 	var sign_opp: float = -ps
-	for mag in [300.0, 160.0, 440.0]:
+	# 尽量送到对方后场：陪练从后场接发/组织，攻手能拿到足够高的击球点，
+	# 扣球线路和速度才和正常发球接发后的进攻一致。
+	for mag in [780.0, 620.0, 460.0, 300.0, 160.0]:
 		var target_x: float = sign_opp * float(mag)
 		var res = _traj_script.solve_custom_dig(
 			ball.global_position, ball.velocity, ball.shooter != null,
 			float(helper.final_set_force), float(helper.team_dir), target_x,
-			{"desired_peak": 170.0, "min_peak": 80.0, "max_time": 3.6, "min_x": 30.0, "max_x": 880.0}
+			{"desired_peak": 220.0, "min_peak": 100.0, "max_time": 3.8, "min_x": 30.0, "max_x": 880.0}
 		)
 		if res is Dictionary and bool(res.get("ok", false)):
 			# 只有球已经越过球网落在对面半场才算成功送过网
@@ -1298,13 +1312,17 @@ func _update_hint(ball) -> void:
 	var incoming_opp: bool = ball.belonging == _opp_team and ball.shooter != null \
 		and ball.shooter.team == _opp_team and float(ball.hit_times) >= 3
 	if incoming_opp:
-		var lx: float = float(ball.target_position.global_position.x)
-		if _traj_script != null:
-			var pred = _traj_script.predict_ball(ball)
-			if pred is Dictionary and not pred.is_empty():
-				var p_lx = pred.get("landing_x", NAN)
-				if p_lx != null and not is_nan(float(p_lx)):
-					lx = float(p_lx)
+		_hint_pred_counter += 1
+		if _hint_pred_counter >= 6:
+			_hint_pred_counter = 0
+			_hint_pred_lx = NAN
+			if _traj_script != null:
+				var pred = _traj_script.predict_ball(ball)
+				if pred is Dictionary and not pred.is_empty() and not bool(pred.get("hit_net", false)):
+					var p_lx = pred.get("landing_x", NAN)
+					if p_lx != null and not is_nan(float(p_lx)):
+						_hint_pred_lx = float(p_lx)
+		var lx: float = _hint_pred_lx if not is_nan(_hint_pred_lx) else float(ball.target_position.global_position.x)
 		var zone := "中路"
 		var trainee_x: float = float(_trainee.global_position.x)
 		if absf(lx - trainee_x) < 110.0:
@@ -1317,8 +1335,10 @@ func _update_hint(ball) -> void:
 			zone = "底线"
 		_lbl_hint.text = "来球 %d ｜ 落点：%s" % [int(ball.speed), zone]
 	elif ball.belonging == _trainee_team and not bool(ball.is_service):
+		_hint_pred_counter = 0
 		_lbl_hint.text = "弹反成功会把球慢慢弹回去；球留在己方时可直接扣或空摘"
 	else:
+		_hint_pred_counter = 0
 		_lbl_hint.text = "站到落点下方，球进可扣范围时按平扣"
 
 
