@@ -1,7 +1,7 @@
 {
 	"mod_name": "BetterTraining",
 	"display_name": "弹反训练",
-	"version": "0.1.0",
+	"version": "0.1.1",
 	"author": "CPY",
 	"description": "弹反训练：首页新增训练入口，每回合由你发球，陪练队真实接发、组织并扣球，陪你练读球、走位和连续弹反；带实时连弹/成功率/反应统计与失误提示。需要游戏 0.70 及以上。",
 	"aux_script": "BetterTraining.gd"
