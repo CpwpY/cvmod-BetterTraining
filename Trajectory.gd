@@ -182,7 +182,7 @@ static func simulate(pos: Vector2, vel: Vector2, forces: Array, opts: Dictionary
 static func predict_ball(ball) -> Dictionary:
 	if ball == null:
 		return {}
-	return simulate(ball.global_position, ball.velocity, snapshot_forces(ball), {"duration": 6.0})
+	return simulate(ball.global_position, ball.velocity, snapshot_forces(ball), {"duration": 3.2})
 
 
 ## 解算自定义传球（Custom Dig）：返回 {ok, dir, length, landing_x, peak, time}。
@@ -194,6 +194,9 @@ static func solve_custom_dig(ball_pos: Vector2, old_vel: Vector2, shooter_presen
 	var desired_peak: float = float(opts.get("desired_peak", 220.0))
 	var min_peak: float = float(opts.get("min_peak", 80.0))
 	var max_time: float = float(opts.get("max_time", 2.6))
+	# 二分搜索用更长的模拟时长，避免高角度球在 max_time 内还没落地时被误判为无解；
+	# 最终候选仍按 max_time 过滤。
+	var search_time: float = maxf(max_time, 6.0)
 	var min_x: float = float(opts.get("min_x", 30.0))
 	var max_x: float = float(opts.get("max_x", 880.0))
 
@@ -213,28 +216,36 @@ static func solve_custom_dig(ball_pos: Vector2, old_vel: Vector2, shooter_presen
 		var dir := Vector2(dir_sign * cos(rad), -sin(rad)).normalized()
 		var lo := 0.02
 		var hi := 1.0
-		var lo_res := _dig_trial(ball_pos, base_vel, keep_forces, dir, lo * set_force_value, max_time)
-		var hi_res := _dig_trial(ball_pos, base_vel, keep_forces, dir, hi * set_force_value, max_time)
-		if float(hi_res["landing_x"]) < float(lo_res["landing_x"]) and team_dir < 0.0:
-			# 对 team2 来说 x 越小越靠近网；仍按目标落点二分
-			pass
-		if not _reachable(lo_res, min_x, max_x) and not _reachable(hi_res, min_x, max_x):
-			# 两端都不在合法区，取更接近目标的那个试一个中间值
-			pass
-		var length_best := hi
-		var res_best := hi_res
+		var hi_res := _dig_trial(ball_pos, base_vel, keep_forces, dir, hi * set_force_value, search_time)
+		var guard := 0
+		while guard < 8:
+			var hi_lx = hi_res.get("landing_x", NAN)
+			if hi_lx != null and not is_nan(float(hi_lx)):
+				break
+			hi = (lo + hi) * 0.5
+			hi_res = _dig_trial(ball_pos, base_vel, keep_forces, dir, hi * set_force_value, search_time)
+			guard += 1
+		var lo_res := _dig_trial(ball_pos, base_vel, keep_forces, dir, lo * set_force_value, search_time)
+		var lx_lo = lo_res.get("landing_x", NAN)
+		var lx_hi = hi_res.get("landing_x", NAN)
+		if lx_lo == null or is_nan(float(lx_lo)) or lx_hi == null or is_nan(float(lx_hi)):
+			continue
+		var length_best := lo
+		var res_best := lo_res
 		# 判断落点 x 随 length 的单调方向
-		var direction_positive: bool = float(hi_res["landing_x"]) >= float(lo_res["landing_x"])
-		var target_reachable := false
+		var direction_positive: bool = float(lx_hi) >= float(lx_lo)
 		for _i in range(12):
 			var mid := (lo + hi) * 0.5
-			var res := _dig_trial(ball_pos, base_vel, keep_forces, dir, mid * set_force_value, max_time)
-			var lx: float = float(res["landing_x"])
+			var res := _dig_trial(ball_pos, base_vel, keep_forces, dir, mid * set_force_value, search_time)
+			var lx_raw = res.get("landing_x", NAN)
+			if lx_raw == null or is_nan(float(lx_raw)):
+				hi = mid
+				continue
+			var lx: float = float(lx_raw)
 			var need_more := (lx < target_x) if direction_positive else (lx > target_x)
 			if lx == target_x:
 				length_best = mid
 				res_best = res
-				target_reachable = true
 				break
 			if need_more:
 				lo = mid
@@ -242,26 +253,33 @@ static func solve_custom_dig(ball_pos: Vector2, old_vel: Vector2, shooter_presen
 				hi = mid
 			length_best = mid
 			res_best = res
-			if absf(lx - target_x) <= 8.0:
-				target_reachable = true
-				break
-		var lx2: float = float(res_best.get("landing_x", NAN))
-		if not is_nan(lx2) and absf(lx2 - target_x) <= 40.0 and _reachable(res_best, min_x, max_x):
-			var peak: float = float(res_best["max_height"])
-			var t: float = float(res_best["landing_time"])
-			var ok_peak: bool = peak >= min_peak and t <= max_time
-			if ok_peak:
-				var score: float = absf(lx2 - target_x) + absf(peak - desired_peak) * 0.12 + t * 4.0
-				if best.is_empty() or score < float(best["score"]):
-					best = {
-						"ok": true,
-						"dir": dir,
-						"length": length_best,
-						"landing_x": lx2,
-						"peak": peak,
-						"time": t,
-						"score": score,
-					}
+		# 二分只找到了正好落在目标点的力度；有时那个力度峰值不够。
+		# 再试几个稍大的力度，牺牲一点落点误差换取足够的过网高度。
+		var try_lengths: Array = [length_best, length_best * 1.03, length_best * 1.06, length_best * 1.1,
+			length_best * 1.15, length_best * 1.2, length_best * 1.28, length_best * 1.38, length_best * 1.5]
+		for tl in try_lengths:
+			var test_len: float = clampf(float(tl), 0.02, 1.0)
+			var test_res: Dictionary = _dig_trial(ball_pos, base_vel, keep_forces, dir, test_len * set_force_value, search_time)
+			var lx2 = test_res.get("landing_x", NAN)
+			if lx2 == null or is_nan(float(lx2)):
+				continue
+			if absf(float(lx2) - target_x) > 40.0 or not _reachable(test_res, min_x, max_x):
+				continue
+			var peak: float = float(test_res["max_height"])
+			var t: float = float(test_res["landing_time"])
+			if peak < min_peak or t > max_time:
+				continue
+			var score: float = absf(float(lx2) - target_x) + absf(peak - desired_peak) * 0.3 + t * 3.0
+			if best.is_empty() or score < float(best["score"]):
+				best = {
+					"ok": true,
+					"dir": dir,
+					"length": test_len,
+					"landing_x": float(lx2),
+					"peak": peak,
+					"time": t,
+					"score": score,
+				}
 
 	if not best.is_empty():
 		return best
@@ -361,9 +379,9 @@ static func solve_spike(player, ball, target_x: float, style: String = "flat", o
 	var team_dir: float = float(player.team_dir)
 	var angles: Array = []
 	if style == "kill":
-		angles = [-82.0, -74.0, -66.0, -58.0, -50.0, -42.0, -34.0, -26.0]
+		angles = [-78.0, -64.0, -50.0, -36.0, -22.0]
 	else:
-		angles = [-20.0, -12.0, -4.0, 4.0, 12.0, 20.0, 28.0, 36.0, 44.0]
+		angles = [-20.0, -8.0, 4.0, 16.0, 28.0, 40.0]
 	var duration: float = float(opts.get("duration", 2.4))
 	var search_dur: float = maxf(duration, 4.5)
 	var max_err: float = float(opts.get("max_err", 48.0))
@@ -386,7 +404,7 @@ static func solve_spike(player, ball, target_x: float, style: String = "flat", o
 		if far_sign == 0.0:
 			far_sign = team_dir
 		var power_best: float = hi
-		for _i in range(10):
+		for _i in range(8):
 			var mid: float = (lo + hi) * 0.5
 			var res_mid: Dictionary = predict_spike_custom(player, ball, unit_dir * mid, {"duration": search_dur, "stop_at_net": false})
 			var lx = res_mid.get("landing_x", NAN)
@@ -400,7 +418,8 @@ static func solve_spike(player, ball, target_x: float, style: String = "flat", o
 			power_best = mid
 		# 用最终 power 正式预测（含撞网判定）
 		var power: float = clampf(power_best, 0.3, 1.0)
-		var res: Dictionary = predict_spike_custom(player, ball, unit_dir * power, {"duration": search_dur})
+		var samples: Array = []
+		var res: Dictionary = predict_spike_custom(player, ball, unit_dir * power, {"duration": search_dur, "samples": samples})
 		if bool(res.get("hit_net", false)):
 			continue
 		var lx2 = res.get("landing_x", NAN)
@@ -432,6 +451,7 @@ static func solve_spike(player, ball, target_x: float, style: String = "flat", o
 				"hit_net": false,
 				"score": score,
 				"res": res,
+				"samples": samples,
 			}
 	if not best.is_empty():
 		return best
@@ -463,7 +483,8 @@ static func parry_window_ok(res: Dictionary, samples: Array, trainee_x: float, t
 			continue
 		if y > 20.0 or y < -420.0:
 			continue
-		var reach: float = trainee_range + 680.0 * t + 90.0
+		# 玩家到球的路程：扣除约 0.15s 反应时间后，按玩家移动速度留出容错。
+		var reach: float = trainee_range + 680.0 * maxf(0.0, t - 0.15)
 		if absf(x - trainee_x) <= reach and spd >= need_speed:
 			return true
 	return false
