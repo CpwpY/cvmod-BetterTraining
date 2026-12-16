@@ -97,7 +97,7 @@ func tick(_delta: float) -> void:
 	if not _players_valid():
 		return
 
-	_ensure_arms_down()
+	_update_defend(ball)
 
 	# 我方刚触过球、但发球阶段 atker_setter 还在等一帧同步 belonging：
 	# 这期间绝不能再让第二个人去触球（否则会出现多人抢着空摘、接发混乱）。
@@ -137,10 +137,14 @@ func _players_valid() -> bool:
 	return true
 
 
-func _ensure_arms_down() -> void:
+func _update_defend(ball) -> void:
+	# 我方无球权时（对方持球 / 发球飞行中）站在地面的队员张开双臂保护接球，
+	# 对应实战里高玩在对方半场有球时约 75%~80% 的地面防守姿态；
+	# 球权在我方时收臂，避免自己的手臂碰到本队的一传/二传。
+	var defending: bool = ball.belonging != team
 	for p in opponents:
 		if is_instance_valid(p):
-			p.is_defend = false
+			p.is_defend = defending and p.is_on_floor() and not p.is_hit
 			p.block_state = false
 
 
@@ -260,10 +264,9 @@ func _do_receive(ball) -> void:
 
 
 func _update_targets(px: float) -> void:
-	# 一传和二传都留在离网一定距离的位置，避免连续回合后越打越贴网，
-	# 导致扣球线路压到网口、球路忽高忽低。
-	_pass_x = _clamp_own(px + team_dir * 220.0, 420.0, 760.0)
-	_attack_x = _clamp_own(_pass_x + team_dir * 120.0, 360.0, 620.0)
+	# 参考高质量回放：二传和攻手都在离网 150~300px 的区域组织进攻。
+	_pass_x = _clamp_own(px + team_dir * 220.0, 220.0, 360.0)
+	_attack_x = _clamp_own(_pass_x + team_dir * 120.0, 160.0, 420.0)
 
 
 func _pick_roles(px: float, is_serve: bool = false) -> void:
@@ -320,7 +323,7 @@ func _first_touch(ball) -> void:
 	var res: Dictionary = _traj.solve_custom_dig(
 		ball.global_position, ball.velocity, ball.shooter != null,
 		float(_receiver.final_set_force), team_dir, _pass_x,
-		{"desired_peak": 235.0, "min_peak": 165.0, "max_time": 3.4, "min_x": 25.0, "max_x": 880.0}
+		{"desired_peak": 360.0, "min_peak": 260.0, "max_time": 3.4, "min_x": 25.0, "max_x": 880.0}
 	)
 	if bool(res.get("ok", false)):
 		var dir: Vector2 = res["dir"]
@@ -381,7 +384,7 @@ func _second_touch(ball) -> void:
 	var res: Dictionary = _traj.solve_custom_dig(
 		ball.global_position, ball.velocity, ball.shooter != null,
 		float(_setter.final_set_force), team_dir, target_x,
-		{"desired_peak": 320.0, "min_peak": 250.0, "max_time": 2.2, "min_x": 60.0, "max_x": 800.0}
+		{"desired_peak": 460.0, "min_peak": 320.0, "max_time": 2.8, "min_x": 60.0, "max_x": 800.0}
 	)
 	if bool(res.get("ok", false)):
 		var dir: Vector2 = res["dir"]
@@ -554,15 +557,15 @@ func _attack_opts(style: String) -> Dictionary:
 	var opts := {"duration": 2.4}
 	if style == "flat":
 		if difficulty == "easy":
-			opts["prefer_speed"] = 2160.0
+			opts["prefer_speed"] = 2400.0
 			opts["time_weight"] = 1.2
 			opts["want_angle"] = 8.0
 		elif difficulty == "normal":
-			opts["prefer_speed"] = 2360.0
+			opts["prefer_speed"] = 2700.0
 			opts["time_weight"] = 2.2
 			opts["want_angle"] = 4.0
 		else:
-			opts["prefer_speed"] = 2850.0
+			opts["prefer_speed"] = 3200.0
 			opts["time_weight"] = 4.0
 			opts["want_angle"] = -2.0
 	else:
@@ -612,7 +615,7 @@ func _desired_target_x(trainee_x: float) -> float:
 					return chase
 				if roll < 0.55:
 					return mid
-				if roll < 0.8:
+				if roll < 0.95:
 					return deep
 				return near
 			else:
@@ -620,7 +623,7 @@ func _desired_target_x(trainee_x: float) -> float:
 					return chase
 				if roll < 0.5:
 					return mid
-				if roll < 0.75:
+				if roll < 0.95:
 					return deep
 				return near
 
