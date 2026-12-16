@@ -176,6 +176,7 @@ func _on_director_error(message: String) -> void:
 func _process(_delta: float) -> void:
 	if not _booted:
 		return
+	_suppress_slowmo()
 	var now := Time.get_ticks_msec()
 	if now >= _home_poll_next_ms:
 		_home_poll_next_ms = now + 200
@@ -203,6 +204,7 @@ func _physics_process(delta: float) -> void:
 		return
 	if _paused:
 		return
+	_suppress_slowmo()
 	_elapsed += delta
 
 	# 等待上一回合的新发球就绪
@@ -237,6 +239,16 @@ func _physics_process(delta: float) -> void:
 
 	if _goal_type == "time" and _elapsed >= float(_goal_value):
 		_finish_session("goal")
+
+
+func _suppress_slowmo() -> void:
+	# 弹反训练里不需要慢动作：AI 传球/弹反触发的 0.3s 慢动作直接拉回 1 倍速。
+	if not _session_active or _starting or _paused or _session_finished:
+		return
+	if Game.is_stop:
+		return
+	if not is_equal_approx(float(Game.time_scale), 1.0):
+		Game.time_scale = 1.0
 
 
 func _training_game_ok() -> bool:
