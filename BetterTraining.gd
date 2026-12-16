@@ -1065,6 +1065,7 @@ func _finish_session(reason: String) -> void:
 func _on_trainee_atk_force(_type: int, _force) -> void:
 	if not _session_active:
 		return
+	_suppress_slowmo()
 	if _trainee == null or not is_instance_valid(_trainee):
 		return
 	var value := float(_trainee.cur_atk_value)
@@ -1098,6 +1099,7 @@ func _on_parry_success() -> void:
 func _on_trainee_dig(_type: int, _is_cancel: bool, _angle: Vector2, _length: float) -> void:
 	if not _session_active:
 		return
+	_suppress_slowmo()
 	var ball = RoundManager.ball
 	if ball == null or bool(ball.is_service):
 		return
@@ -1110,6 +1112,7 @@ func _on_trainee_dig(_type: int, _is_cancel: bool, _angle: Vector2, _length: flo
 func _on_trainee_defended() -> void:
 	if not _session_active:
 		return
+	_suppress_slowmo()
 	var ball = RoundManager.ball
 	if ball == null or bool(ball.is_service):
 		return
@@ -1121,6 +1124,7 @@ func _on_trainee_defended() -> void:
 
 func _on_opponent_atk_force(type: int, _force, p) -> void:
 	# 陪练的扣球（平扣/钉地板）出球时记录；HighPass/HighUnPass 是传球不算
+	_suppress_slowmo()
 	if type == 3 or type == 4:
 		return
 	var ball = RoundManager.ball
@@ -1143,7 +1147,7 @@ func _on_opponent_atk_force(type: int, _force, p) -> void:
 
 
 func _on_opponent_dig(_type: int, _is_cancel: bool, _angle: Vector2, _length: float, _p) -> void:
-	pass
+	_suppress_slowmo()
 
 
 func _poll_trainee_swing(ball) -> void:
