@@ -32,6 +32,14 @@ var _pass_x := 0.0
 var _attack_x := 0.0
 var _debug := false
 var _last_error_log_ms := 0
+var _pred_cache_physics := -1
+var _pred_cache: Dictionary = {}
+var _sync_wait_frames := 0
+var _plan_attacker = null
+var _plan_atker = null
+var _plan_hit_times := -1
+var _plan_dir := Vector2.ZERO
+var _plan_ready := false
 
 
 func _ready() -> void:
@@ -71,6 +79,11 @@ func reset_for_round() -> void:
 	_attacker = null
 	_pass_x = 0.0
 	_attack_x = 0.0
+	_plan_attacker = null
+	_plan_atker = null
+	_plan_hit_times = -1
+	_plan_dir = Vector2.ZERO
+	_plan_ready = false
 
 
 func tick(_delta: float) -> void:
@@ -85,6 +98,15 @@ func tick(_delta: float) -> void:
 		return
 
 	_ensure_arms_down()
+
+	# 我方刚触过球、但发球阶段 atker_setter 还在等一帧同步 belonging：
+	# 这期间绝不能再让第二个人去触球（否则会出现多人抢着空摘、接发混乱）。
+	if ball.atker != null and is_instance_valid(ball.atker) and ball.atker.team == team and ball.belonging != team:
+		_sync_wait_frames += 1
+		if _sync_wait_frames < 40:
+			return
+	else:
+		_sync_wait_frames = 0
 
 	if bool(ball.disable) or bool(ball.is_falled):
 		_idle_formation()
@@ -141,16 +163,23 @@ func _clamp_player_side(x: float, lo: float, hi: float) -> float:
 func _heading_to_us(ball) -> bool:
 	if ball.global_position.x * side > 0.0:
 		return true
-	var tx: float = _predict_landing_x(ball)
-	if not is_nan(tx) and tx * side > 10.0:
-		return true
+	if float(ball.velocity.x) * side <= 15.0:
+		return false
 	if float(ball.target_position.global_position.x) * side > 10.0 and ball.velocity.length() > 30.0:
 		return true
 	return false
 
 
+func _get_pred(ball) -> Dictionary:
+	var frame: int = Engine.get_physics_frames()
+	if frame != _pred_cache_physics:
+		_pred_cache_physics = frame
+		_pred_cache = _traj.predict_ball(ball)
+	return _pred_cache
+
+
 func _predict_landing_x(ball) -> float:
-	var pred = _traj.predict_ball(ball)
+	var pred := _get_pred(ball)
 	if pred.is_empty():
 		return NAN
 	if bool(pred.get("hit_net", false)):
@@ -190,25 +219,28 @@ func _move_others_home(exclude: Array) -> void:
 
 
 func _do_receive(ball) -> void:
-	var pred = _traj.predict_ball(ball)
 	var tx: float = NAN
-	if not pred.is_empty() and not bool(pred.get("hit_net", false)):
-		tx = float(pred.get("landing_x", NAN))
+	# 球还在对方半场较远处时先用游戏自带落点；进入本方半场再用精确预测，
+	# 避免每一帧都跑完整物理预演。
+	if float(ball.global_position.x) * side > -200.0:
+		tx = _predict_landing_x(ball)
+	if is_nan(tx):
+		tx = float(ball.target_position.global_position.x)
 	var px: float = tx if (not is_nan(tx) and tx * side > 0.0) else float(ball.global_position.x)
 	px = _clamp_own(px, 30.0, 860.0)
 
 	if not _incoming_active:
 		_incoming_active = true
-		_pick_roles(px)
+		_pick_roles(px, bool(ball.is_service))
 	else:
 		# 落点预测变化较大时换更近的接应
 		if _receiver != null and is_instance_valid(_receiver):
-			if not (_receiver.is_in_atk_area and _receiver.is_ball_in_area):
+			if not _receiver.is_hit and not (_receiver.is_in_atk_area and _receiver.is_ball_in_area):
 				var better = _best_receiver(px)
 				if better != null and better != _receiver:
 					var d_cur: float = absf(_receiver.global_position.x - px)
 					var d_new: float = absf(better.global_position.x - px)
-					if d_new + 90.0 < d_cur:
+					if d_new + 150.0 < d_cur:
 						_receiver = better
 						_assign_others()
 
@@ -223,12 +255,27 @@ func _do_receive(ball) -> void:
 
 	if _receiver == null or not is_instance_valid(_receiver):
 		return
-	if _receiver.is_in_atk_area and _receiver.is_ball_in_area and not _receiver.is_hit and not _receiver.is_dig_cd:
+	if not _receiver.is_hit and _receiver.is_in_atk_area and _receiver.is_ball_in_area and not _receiver.is_dig_cd:
 		_first_touch(ball)
 
 
-func _pick_roles(px: float) -> void:
-	var best = _best_receiver(px)
+func _update_targets(px: float) -> void:
+	# 一传和二传都留在离网一定距离的位置，避免连续回合后越打越贴网，
+	# 导致扣球线路压到网口、球路忽高忽低。
+	_pass_x = _clamp_own(px + team_dir * 220.0, 420.0, 760.0)
+	_attack_x = _clamp_own(_pass_x + team_dir * 120.0, 360.0, 620.0)
+
+
+func _pick_roles(px: float, is_serve: bool = false) -> void:
+	var best = null
+	if is_serve:
+		# 接发球优先让二传接：接球范围最大（base_atk_range 120），更稳
+		for p in opponents:
+			if p != null and is_instance_valid(p) and str(p.player_name) == "SecondAtker":
+				best = p
+				break
+	if best == null:
+		best = _best_receiver(px)
 	_receiver = best
 	_assign_others()
 
@@ -269,26 +316,22 @@ func _assign_others() -> void:
 	_attacker = rest[1] if rest.size() > 1 else (rest[0] if rest.size() > 0 else null)
 
 
-func _update_targets(px: float) -> void:
-	_pass_x = _clamp_own(px + team_dir * 220.0, 140.0, 780.0)
-	_attack_x = _clamp_own(_pass_x + team_dir * 120.0, 80.0, 620.0)
-
-
 func _first_touch(ball) -> void:
 	var res: Dictionary = _traj.solve_custom_dig(
 		ball.global_position, ball.velocity, ball.shooter != null,
 		float(_receiver.final_set_force), team_dir, _pass_x,
-		{"desired_peak": 200.0, "min_peak": 120.0, "max_time": 3.4, "min_x": 25.0, "max_x": 880.0}
+		{"desired_peak": 235.0, "min_peak": 165.0, "max_time": 3.4, "min_x": 25.0, "max_x": 880.0}
 	)
 	if bool(res.get("ok", false)):
 		var dir: Vector2 = res["dir"]
 		var length: float = float(res["length"])
 		_receiver.dig_rpc(DIG_DEFEND, false, dir, length)
 	else:
-		_receiver.dig_rpc(DIG_ATK)
+		# 安全垫高：往自己半场上方垫，不冒险把球送过网
+		_receiver.dig_rpc(DIG_DEFEND, false, Vector2(side * 0.15, -0.99), 0.35)
 		_report_error("first_touch_solver_failed")
 		if _debug:
-			print("[BT-Director] first touch solver failed pos=", ball.global_position, " vel=", ball.velocity, " target=", _pass_x, " px=", _pass_x + team_dir * 220.0, " res=", res)
+			print("[BT-Director] first touch solver failed pos=", ball.global_position, " vel=", ball.velocity, " target=", _pass_x, " res=", res)
 	emit_signal("touch_issued", _receiver, "first_touch", res)
 	if _debug:
 		print("[BT-Director] first touch ", _receiver.player_name, " target=", _pass_x, " res=", res)
@@ -303,7 +346,7 @@ func _do_set(ball) -> void:
 	if _setter == null:
 		return
 
-	var pred = _traj.predict_ball(ball)
+	var pred := _get_pred(ball)
 	var tx: float = NAN
 	if not pred.is_empty() and not bool(pred.get("hit_net", false)):
 		tx = float(pred.get("landing_x", NAN))
@@ -325,7 +368,8 @@ func _do_set(ball) -> void:
 		_move_to(_attacker, _attack_x, true)
 	_move_others_home([_setter, _attacker, _receiver])
 
-	if _setter.is_in_atk_area and _setter.is_ball_in_area and not _setter.is_hit and not _setter.is_dig_cd:
+	if _setter.is_in_atk_area and _setter.is_ball_in_area and not _setter.is_hit and not _setter.is_dig_cd \
+			and absf(float(ball.global_position.x) - float(_setter.global_position.x)) <= 60.0:
 		_second_touch(ball)
 
 
@@ -337,7 +381,7 @@ func _second_touch(ball) -> void:
 	var res: Dictionary = _traj.solve_custom_dig(
 		ball.global_position, ball.velocity, ball.shooter != null,
 		float(_setter.final_set_force), team_dir, target_x,
-		{"desired_peak": 310.0, "min_peak": 220.0, "max_time": 2.1, "min_x": 60.0, "max_x": 800.0}
+		{"desired_peak": 320.0, "min_peak": 250.0, "max_time": 2.2, "min_x": 60.0, "max_x": 800.0}
 	)
 	if bool(res.get("ok", false)):
 		var dir: Vector2 = res["dir"]
@@ -346,6 +390,8 @@ func _second_touch(ball) -> void:
 	else:
 		_setter.dig_rpc(DIG_ATK)
 		_report_error("second_touch_solver_failed")
+		if _debug:
+			print("[BT-Director] second touch solver failed setter=", _setter.player_name, " force=", float(_setter.final_set_force), " shooter=", ball.shooter != null, " pos=", ball.global_position, " vel=", ball.velocity, " target=", target_x, " res=", res)
 	_attack_x = target_x
 	emit_signal("touch_issued", _setter, "set", res)
 	if _debug:
@@ -433,7 +479,7 @@ func _do_attack(ball) -> void:
 		return
 	var attacker = _attacker
 
-	var pred = _traj.predict_ball(ball)
+	var pred := _get_pred(ball)
 	var tx: float = NAN
 	if not pred.is_empty() and not bool(pred.get("hit_net", false)):
 		tx = float(pred.get("landing_x", NAN))
@@ -441,66 +487,67 @@ func _do_attack(ball) -> void:
 		tx = float(ball.target_position.global_position.x)
 	var px: float = _clamp_own(tx, 30.0, 860.0)
 
-	_move_to(attacker, px, false)
+	var stand_x: float = px
+	_move_to(attacker, stand_x, false)
 	_move_others_home([attacker])
 
 	var ball_above: float = attacker.global_position.y - ball.global_position.y
 
 	if attacker.is_on_floor():
-		if absf(attacker.global_position.x - px) < 120.0 \
+		if absf(attacker.global_position.x - stand_x) < 80.0 \
 				and ball_above > 80.0 and ball_above < attacker.jump_force / 2000.0 \
 				and ball.velocity.y > -260.0 and ball.force_arr.is_empty():
-			if attacker.can_dash:
-				attacker.dash(Vector2(team_dir, 0.0))
 			var factor: float = clampf(ball_above / (attacker.jump_force / 10000.0), 0.25, 1.0)
 			attacker.jump(attacker.jump_force * factor)
 	else:
-		if attacker.can_dash and ball_above < 380.0 and attacker.velocity.x * team_dir < 260.0:
-			attacker.dash(Vector2(team_dir, 0.0))
+		_move_to(attacker, stand_x, false)
 
-	if not attacker.animation_player.is_playing() and attacker.can_spike and not attacker.is_hit \
-			and float(attacker.ball_dis) <= 155.0:
-		_perform_attack(attacker, ball)
+	# 扣球方案提前算好（球还在上升/刚过高点时），出手帧只发指令，
+	# 不在可扣到的瞬间跑耗时解算，避免手机卡顿导致挥空。
+	var press_ok: bool = not attacker.animation_player.is_playing() and attacker.can_spike and not attacker.is_hit \
+		and float(attacker.ball_dis) <= 155.0 \
+		and -float(ball.global_position.y) > float(Game.web_height) + 50.0
+	if _plan_attacker != attacker or _plan_atker != ball.atker or _plan_hit_times != int(ball.hit_times):
+		_plan_attacker = attacker
+		_plan_atker = ball.atker
+		_plan_hit_times = int(ball.hit_times)
+		_plan_ready = false
+		_plan_dir = Vector2.ZERO
+	if not press_ok and not _plan_ready and ball.force_arr.is_empty() and float(ball.velocity.y) > -260.0 \
+			and -float(ball.global_position.y) > float(Game.web_height) + 50.0 \
+			and float(attacker.ball_dis) <= 380.0:
+		_compute_attack_plan(attacker, ball)
+	if press_ok:
+		if _plan_ready:
+			if _debug:
+				print("[BT-Director] attack CUSTOM-FLAT plan=", _plan_dir, " pos=", attacker.global_position, " ball=", ball.global_position)
+			attacker.atk_rpc(0, _plan_dir)
+		else:
+			if _debug:
+				print("[BT-Director] attack fallback NORMAL pos=", attacker.global_position, " ball=", ball.global_position)
+			attacker.atk_rpc(ATK_NORMAL)
 
 
-func _perform_attack(attacker, ball) -> void:
+func _compute_attack_plan(attacker, ball) -> void:
+	var blocking: bool = _trainee_blocking(ball)
 	var trainee_x: float = float(trainee.global_position.x)
 	var desired: float = _desired_target_x(trainee_x)
-	var blocking: bool = _trainee_blocking(ball)
-	if _debug:
-		print("[BT-Director] attack start ", attacker.player_name, " pos=", attacker.global_position, " vel=", attacker.velocity, " force=", attacker.final_spike_force, " ball=", ball.global_position, " bvel=", ball.velocity, " trainee_x=", trainee_x, " blocking=", blocking)
-	# 目标落点若太深，球到落点时会因阻力掉到 2000 以下；逐步往网前收，
-	# 或太靠前玩家来不及就位时，向两边搜索最近的可练落点。
-	var toward_net: float = -team_dir
-	var offsets: Array = [0.0, 90.0, -90.0, 180.0, -180.0, 270.0, -270.0, 360.0, -360.0, 450.0, -450.0]
-	for off in offsets:
-		var delta: float = float(off)
-		var target: float = _clamp_player_side(desired + toward_net * float(delta), 70.0, 860.0)
-		var depth: float = absf(target)
-		var try_kill: bool = false
-		if not blocking and line_pref != "deep" and difficulty != "easy":
-			if line_pref == "near" or depth <= 470.0:
-				try_kill = true
-		if try_kill:
-			var kill_sol: Dictionary = _traj.solve_spike(attacker, ball, target, "kill", _attack_opts("kill"))
-			if bool(kill_sol.get("ok", false)) and _custom_spike_valid(attacker, ball, kill_sol, trainee_x):
-				if _debug:
-					print("[BT-Director] attack CUSTOM-KILL want=", desired, " target=", target, " sol=", kill_sol)
-				attacker.atk_rpc(0, Vector2(kill_sol["dir"]))
-				return
+	if blocking:
+		# 你正在起跳拦网：别把球往拦网手上打，往深区偏一点。
+		desired = _clamp_player_side(desired + side * 120.0, 70.0, 860.0)
+	# 首选按落点偏好；若该落点在你附近无法满足可弹反条件，再试一次贴近你的落点。
+	var targets: Array = [desired]
+	var near_you: float = _clamp_player_side(trainee_x + side * 40.0, 70.0, 860.0)
+	if absf(near_you - desired) > 30.0:
+		targets.append(near_you)
+	for target in targets:
 		var flat_sol: Dictionary = _traj.solve_spike(attacker, ball, target, "flat", _attack_opts("flat"))
-		var flat_valid: bool = bool(flat_sol.get("ok", false)) and _custom_spike_valid(attacker, ball, flat_sol, trainee_x)
-		if flat_valid:
+		if bool(flat_sol.get("ok", false)) and _custom_spike_valid(attacker, ball, flat_sol, trainee_x):
+			_plan_dir = Vector2(flat_sol["dir"])
+			_plan_ready = true
 			if _debug:
-				print("[BT-Director] attack CUSTOM-FLAT want=", desired, " target=", target, " sol=", flat_sol)
-			attacker.atk_rpc(0, Vector2(flat_sol["dir"]))
+				print("[BT-Director] attack plan target=", target, " dir=", _plan_dir, " blocking=", blocking, " pos=", attacker.global_position, " ball=", ball.global_position)
 			return
-		elif _debug:
-			print("[BT-Director] flat candidate failed want=", desired, " target=", target, " ok=", flat_sol.get("ok", false), " lx=", flat_sol.get("landing_x", "?"), " spd=", flat_sol.get("landing_speed", "?"), " angle=", flat_sol.get("angle", "?"), " peak=", flat_sol.get("peak", "?"), " time=", flat_sol.get("time", "?"))
-	# 保底：真实平扣（AtkType.Normal），保证球往对面场内走
-	if _debug:
-		print("[BT-Director] attack fallback NORMAL want=", desired)
-	attacker.atk_rpc(ATK_NORMAL)
 
 
 func _attack_opts(style: String) -> Dictionary:
@@ -529,8 +576,10 @@ func _attack_opts(style: String) -> Dictionary:
 func _custom_spike_valid(attacker, ball, sol: Dictionary, trainee_x: float) -> bool:
 	if not bool(sol.get("ok", false)):
 		return false
-	var samples: Array = []
-	var res: Dictionary = _traj.predict_spike_custom(attacker, ball, Vector2(sol["dir"]), {"duration": 2.4, "samples": samples})
+	var samples: Array = sol.get("samples", [])
+	var res: Dictionary = sol.get("res", {})
+	if res.is_empty() or samples.is_empty():
+		return false
 	var reach: float = float(trainee.base_atk_range) + 19.9
 	return bool(_traj.parry_window_ok(res, samples, trainee_x, reach, team_dir))
 
