@@ -1393,8 +1393,11 @@ func _do_attack(ball) -> void:
 		var wait_early_ms := _early_after_enabled and _setter_touch_frame >= 0 \
 				and str(attacker.player_name) in ["MainAtker", "SecondAtker"] \
 				and Engine.get_physics_frames() < _setter_touch_frame + 10
+		# 普通三触等高球：等球升到接近击球点再跳（球还在低位上升就跳会弱跳/落地/二次跳，
+		# 最后在低触点挥臂 = “扣球对不上点”）；二触快攻/探头/补扣才允许早跳。
+		var min_jump_above: float = 35.0 if is_quick_atk else 330.0
 		if not wait_early_ms and absf(attacker.global_position.x - stand_x) < jump_near \
-				and ball_above > 35.0 and ball_above < jump_above_lim \
+				and ball_above > min_jump_above and ball_above < jump_above_lim \
 				and not attacker.is_hit:
 			var factor: float = clampf(ball_above / (attacker.jump_force / 10000.0), 0.55, 1.0)
 			attacker.jump(attacker.jump_force * factor)
@@ -1436,10 +1439,11 @@ func _do_attack(ball) -> void:
 		and attacker.can_spike and float(attacker.ball_dis) <= 245.0 \
 		and -float(ball.global_position.y) > min_press_h \
 		and float(ball.velocity.y) > -160.0 and _react_ready()
-	if not is_quick_atk and not low_peak:
+	if not is_quick_atk:
 		# 三触高球：等球到人身前且高于身体 30~120px 再按，避免在检查圈边缘挥空。
 		# 提前起跳 + 二段跳后，人的最高点可以贴到球的高度（press_above≈0）；此时不能再要求
 		# 球高于身体 30px，否则永远不按（early-jump 挥空的主因）。允许 -20..115。
+		# 低平球（low_peak）也不再跳过窗口：跳过会让球在身体上方 160px 时就按，看起来“对不上点”。
 		var min_above: float = -20.0 if _early_jump_done else 30.0
 		press_ok = press_ok and press_dx <= 55.0 and press_above >= min_above and press_above <= 115.0
 	if press_ok:
