@@ -88,6 +88,7 @@ var _jump_above_limit := 0.0
 var _setter_touch_frame := -1
 var _early_after_enabled := false
 var _cover_player = null
+var _main_attack_mode := false
 var _early_jump_lead := 0.5
 # 发球策略：match_mode 下由 director 接管 T2 发球（BT_SERVE=1）；默认 false 回退原版 service。
 var _bt_serve := false
@@ -123,6 +124,7 @@ func _ready() -> void:
 	# 冲刺扣（official52 3-0、54 3-1、55 3-0、56 2-3）。加了 BT_EARLY_JUMP=1 可继续做 A/B。
 	_early_jump_enabled = OS.get_environment("BT_EARLY_JUMP") == "1"
 	_early_after_enabled = OS.get_environment("BT_EARLY_AFTER") == "1"
+	_main_attack_mode = OS.get_environment("BT_MAIN_ATK") == "1"
 	var ja := OS.get_environment("BT_JUMP_ABOVE")
 	if ja != "":
 		_jump_above_limit = float(ja)
@@ -458,7 +460,7 @@ func _home_x(p) -> float:
 
 func _idle_formation() -> void:
 	_block_active = false
-	if match_mode and _we_attacked and ball_belongs_us():
+	if _we_attacked and ball_belongs_us():
 		_post_attack_cover([_attacker])
 		return
 	for p in opponents:
@@ -497,7 +499,7 @@ func _post_attack_cover(exclude: Array) -> void:
 ## 保护者提前起跳：回放 own_cover 27 次有起跳的样本里 77.8% 在拦网触球前跳
 ## （中位提前 46f，提前攻击触球 37f）；起跳后在空中等拦回球，而不是被拦后才跳。
 func _cover_jump(attacker) -> void:
-	if not match_mode or _cover_player == null or not is_instance_valid(_cover_player):
+	if _cover_player == null or not is_instance_valid(_cover_player):
 		return
 	if _cover_player == attacker or _cover_player.is_hit or _cover_player.animation_player.is_playing():
 		return
@@ -512,10 +514,10 @@ func _cover_jump(attacker) -> void:
 		print("[BT-Director] cover pre-jump f=", Engine.get_physics_frames(), " p=", _cover_player.player_name, " x=", _cover_player.global_position.x, " attacker=", (attacker.player_name if attacker != null else "null"))
 
 
-## 训练模式只把真人 trainee 当对手；对抗模式把对方全队三人当对手。
+## 训练与对抗统一：把对方全队（训练 = trainee + 己方两名 helper；对抗 = 炼狱三人）都当对手。
 func _opponents() -> Array:
 	var arr: Array = []
-	if match_mode and trainee != null and is_instance_valid(trainee) and trainee.team != null:
+	if trainee != null and is_instance_valid(trainee) and trainee.team != null:
 		for p in trainee.team.players:
 			if p != null and is_instance_valid(p):
 				arr.append(p)
@@ -526,8 +528,6 @@ func _opponents() -> Array:
 
 func _should_block(ball) -> bool:
 	# 对方半场有球、且球不在飞向我们的路上：让拦网手去网口等。
-	if not match_mode:
-		return false
 	if ball.belonging == team:
 		return false
 	if bool(ball.is_service):
@@ -647,10 +647,6 @@ func _do_receive(ball) -> void:
 	if not _incoming_active:
 		_incoming_active = true
 		_pending_serve_receive = bool(ball.is_service)
-		if not match_mode and not _round_first_receive_done:
-			# 训练模式轮换接发人：副攻接发→主攻扣；主攻接发→副攻扣，避免 24 轮全副攻。
-			_round_first_receive_done = true
-			_serve_recv_toggle = not _serve_recv_toggle
 		_pick_roles(px, bool(ball.is_service))
 	else:
 		# 落点预测变化较大时换更近的接应
@@ -660,10 +656,7 @@ func _do_receive(ball) -> void:
 				if better != null and better != _receiver:
 					var d_cur: float = absf(_receiver.global_position.x - px)
 					var d_new: float = absf(better.global_position.x - px)
-					# 训练模式的“副攻接发轮”不要被落点更近的主攻抢回去，
-					# 否则又变成主攻接发→副攻扣，24 轮全副攻。
-					var keep_forced: bool = (not match_mode) and _serve_recv_toggle and str(_receiver.player_name) == "SubAtker"
-					if d_new + 150.0 < d_cur and not keep_forced:
+					if d_new + 150.0 < d_cur:
 						_receiver = better
 						_assign_others()
 
@@ -695,7 +688,7 @@ func _do_receive(ball) -> void:
 		else:
 			_do_attack(ball)
 			return
-	if _ft_attack_enabled and match_mode and not bool(ball.is_service) and src_opp and not _receiver.is_hit \
+	if _ft_attack_enabled and not bool(ball.is_service) and src_opp and not _receiver.is_hit \
 			and not _receiver.animation_player.is_playing():
 		var near_net: bool = absf(float(ball.global_position.x)) < 320.0
 		# 补扣：我方攻球被拦回，球高/近网（回放：h264、|x|93、in_speed 661）→ 直接再扣。
@@ -704,22 +697,26 @@ func _do_receive(ball) -> void:
 		# （n1_in_speed≤1000 时 atk_first 占多数；1500+ 几乎都 dig）；高速回球不能硬补。
 		if _opp_blocked_us and h_now >= 80.0 and absf(float(ball.global_position.x)) <= 260.0 \
 				and speed_now <= 1000.0 and absf(float(_receiver.global_position.x) - float(ball.global_position.x)) <= 150.0:
-			_begin_first_touch_attack(ball, "rebound")
+			_begin_first_touch_attack(ball, "rebound", _receiver)
 			return
 		# 慢球直攻/探头：对手慢高球过网（in_speed<1500，h 280–480），等球到网口/我方侧
 		# （x*side >= -50）再起跳，不接离网 100+px、h700+ 的远端慢高球（那会来不及起跳）。
-		if (not _opp_blocked_us) and speed_now < 1500.0 and h_now >= 280.0 and h_now <= 480.0 \
+		# 攻手不要求是接应：选离预计触球点最近的非最后触球人（Main/Sub 都可以探头）；
+		# training 也开，这样你弹反过去的慢高球陪练会用探头/慢球直攻打回来。
+		if (not _opp_blocked_us) and speed_now < 1500.0 and h_now >= 330.0 and h_now <= 480.0 \
 				and float(ball.global_position.x) * side >= -50.0 \
-				and absf(float(ball.global_position.x)) <= 160.0 and _attacker != null \
-				and absf(float(_receiver.global_position.x) - float(ball.global_position.x)) <= 180.0:
-			_begin_first_touch_attack(ball, "slow_over")
-			return
+				and absf(float(ball.global_position.x)) <= 180.0:
+			var contact_x: float = _clamp_own(_contact_x_for(ball, 450.0), 60.0, 860.0)
+			var cand = _choose_ft_attacker(ball, contact_x)
+			if cand != null and absf(float(cand.global_position.x) - contact_x) <= 150.0:
+				_begin_first_touch_attack(ball, "slow_over", cand)
+				return
 
 	# 弹反留本方（parry_stay）：不再用“提前跳+定时”赌时机，而是在快球进入接应的拍击区
 	# 且球高 h≈70–260（网口附近/以下）时直接 atk_rpc(NORMAL)。游戏原生 atk_add_force
 	# 会因 ball.shooter 是对手且 speed>2000 走 parry 分支；低触点 + 不跳 → 球被弹起留本方。
 	# 高球（h>260）不做（会变成 over_parry，回放胜率仅 8.3%）；快球未进拍击区继续 dig。
-	if _parry_enabled and match_mode and not bool(ball.is_service) and not _opp_blocked_us and src_opp \
+	if _parry_enabled and not bool(ball.is_service) and not _opp_blocked_us and src_opp \
 			and frame_now >= _parry_cd_until and int(ball.hit_times) >= 2 \
 			and speed_now >= 2000.0 and h_now >= 70.0 and h_now <= 260.0 \
 			and absf(float(_receiver.global_position.x)) <= 280.0 \
@@ -735,7 +732,7 @@ func _do_receive(ball) -> void:
 		return
 	# 拦回球保护（回放 own_cover：26/46 触球在空中；高速拦回 gap 仅 19–60f，地面张臂够不到）：
 	# 我方攻球被拦回时，接应若在拦回球附近且球还在网口高度，先起跳去够空中球（active_air dig）。
-	if match_mode and _opp_blocked_us and _receiver != null and is_instance_valid(_receiver) \
+	if _opp_blocked_us and _receiver != null and is_instance_valid(_receiver) \
 			and _receiver.is_on_floor() and _receiver.jump_cd and not _receiver.is_hit \
 			and not _receiver.animation_player.is_playing() \
 			and h_now >= 80.0 and h_now <= 420.0 \
@@ -745,24 +742,49 @@ func _do_receive(ball) -> void:
 			print("[BT-Director] block-cover jump f=", frame_now, " p=", _receiver.player_name, " ball=", ball.global_position, " h=", h_now)
 	# 原版接发要等 reaction_times（0.6s）；非发球第一触/拦网/parry 原版 Apocalypse 可立即处理。
 	if not _receiver.is_hit and _receiver.is_in_atk_area and _receiver.is_ball_in_area and not _receiver.is_dig_cd \
-			and (not match_mode or not bool(ball.is_service) or _react_ready()):
+			and (not bool(ball.is_service) or _react_ready()):
 		_first_touch(ball)
 
 
-func _begin_first_touch_attack(ball, kind: String) -> void:
+func _choose_ft_attacker(ball, contact_x: float):
+	var best = null
+	var best_d := INF
+	var fallback = null
+	var fallback_d := INF
+	for p in opponents:
+		if p == null or not is_instance_valid(p) or p.is_hit or p.animation_player.is_playing():
+			continue
+		if p == ball.atker or p == _setter:
+			continue
+		var d: float = absf(float(p.global_position.x) - contact_x)
+		if p == _receiver:
+			if d < fallback_d:
+				fallback_d = d
+				fallback = p
+			continue
+		if d < best_d:
+			best_d = d
+			best = p
+	# 探头/慢球直攻优先让非接应、非二传的网口攻手（Sub/Main）打；接应只作兜底，
+	# 避免训练里接应被慢高球拉到深区后由网口二传（spike_force 150 的弱攻手）去探头。
+	return best if best != null else fallback
+
+
+func _begin_first_touch_attack(ball, kind: String, attacker = null) -> void:
 	_ft_attack_mode = kind
 	_ft_attack_frame = Engine.get_physics_frames()
-	_attacker = _receiver
+	var atk = attacker if attacker != null and is_instance_valid(attacker) else _receiver
+	_attacker = atk
 	_quick_pass = false
 	_second_atk_mode = false
 	_attack_done = false
 	_first_touch_kind = kind
 	_first_touch_time = Time.get_ticks_msec() / 1000.0
-	_last_touch_x = float(_receiver.global_position.x)
+	_last_touch_x = float(atk.global_position.x)
 	if kind == "rebound":
 		_opp_blocked_us = false
 	if _debug:
-		print("[BT-Director] first-touch attack begin kind=", kind, " player=", _receiver.player_name, " ball=", ball.global_position, " vel=", ball.velocity)
+		print("[BT-Director] first-touch attack begin kind=", kind, " player=", atk.player_name, " ball=", ball.global_position, " vel=", ball.velocity)
 	_do_attack(ball)
 
 
@@ -786,36 +808,57 @@ func _attack_x_for(p) -> float:
 
 
 func _pick_roles(px: float, is_serve: bool = false) -> void:
-	# 接发不再强制二传包办：谁离落点近谁接（二传只保留很小的让位修正），
-	# 这样二传接发时其他人也能组织，而副攻/主攻接发时二传仍可组织。
+	# 训练模式保持“副攻接发→主攻扣 / 主攻接发→副攻扣”的轮换；
+	# 对抗模式接近回放接发分配：Sub 在可及范围内优先接发（回放 72%），Main 守深区，
+	# 这样 Sub 接发时 Main 也能成为第三触攻手（回放 Main 攻击占比 42%）。
 	_receiver = _best_receiver(px)
-	if not match_mode and _serve_recv_toggle:
-		for p in opponents:
-			if p != null and is_instance_valid(p) and str(p.player_name) == "SubAtker":
-				_receiver = p
-				break
 	_assign_others()
 
 
 func _best_receiver(px: float):
+	# 默认（旧配置，official62/63 3-2 的接发分配）：Main 守深区、Second 辅助、Sub 留给强攻。
+	# BT_MAIN_ATK=1 时改用回放式接发分配（Sub 优先接发，Sub 接发时 Main 成为第三触攻手）。
+	if not _main_attack_mode:
+		var old_best = null
+		var old_score := INF
+		for p in opponents:
+			if p == null or not is_instance_valid(p):
+				continue
+			var t_old: float = absf(p.global_position.x - px) / maxf(float(p.move_speed), 1.0)
+			var nm := str(p.player_name)
+			if nm == "SubAtker":
+				t_old += 0.15
+			elif nm == "SecondAtker":
+				t_old += 0.03
+			else:
+				t_old -= 0.02
+			if t_old < old_score:
+				old_score = t_old
+				old_best = p
+		return old_best
+	# 回放第一触分配：Sub 72% / Main 14% / Second 14%。旧实现把 Sub 排最后（+0.15），
+	# 导致 Main/Second 接发、Sub 永远扣球（Main 几乎不参与第三触）。
+	var eta := {}
 	var best = null
-	var best_score := INF
+	var best_eta := INF
+	var sub_p = null
+	var sec_p = null
 	for p in opponents:
 		if p == null or not is_instance_valid(p):
 			continue
-		var t_seek: float = absf(p.global_position.x - px) / maxf(float(p.move_speed), 1.0)
-		# 不让副攻被接发绑住：副攻是唯一 spike_force=250 的强攻手（主攻/二传 150），
-		# 深区发球优先让主攻/二传接，副攻留作攻手。
-		var name := str(p.player_name)
-		if name == "SubAtker":
-			t_seek += 0.15
-		elif name == "SecondAtker":
-			t_seek += 0.03
-		else:
-			t_seek -= 0.02
-		if t_seek < best_score:
-			best_score = t_seek
+		var t: float = absf(p.global_position.x - px) / maxf(float(p.move_speed), 1.0)
+		eta[p] = t
+		if t < best_eta:
+			best_eta = t
 			best = p
+		if str(p.player_name) == "SubAtker":
+			sub_p = p
+		elif str(p.player_name) == "SecondAtker":
+			sec_p = p
+	if sub_p != null and float(eta.get(sub_p, INF)) <= best_eta + 0.18:
+		return sub_p
+	if sec_p != null and float(eta.get(sec_p, INF)) <= best_eta + 0.06:
+		return sec_p
 	return best
 
 
@@ -851,7 +894,7 @@ func _assign_others() -> void:
 			elif str(p.player_name) == "SubAtker":
 				sub_p = p
 		if main_p != null and sub_p != null:
-			if randf() < 0.82:
+			if randf() < (0.60 if _main_attack_mode else 0.82):
 				_attacker = sub_p
 				_setter = main_p
 			else:
@@ -880,21 +923,13 @@ func _first_touch(ball) -> void:
 	_first_touch_was_service = _pending_serve_receive and _first_touch_kind != "block_rebound"
 	# 第二触直接进攻（快攻/拦回球）：第一触就把球送到网前攻手点，且弧线压低、缩短飞行时间。
 	var quick_prob := 0.0
-	if not bool(ball.is_service) and match_mode:
+	if not bool(ball.is_service):
 		if _opp_blocked_us:
 			quick_prob = 0.78 if difficulty == "hard" else (0.58 if difficulty == "normal" else 0.28)
 		elif absf(_receive_px) <= 560.0:
 			# T1 数据：第三触 51% 被拦、二触仅 18%；把对手进攻后的第一触尽量改成网前快球，
 			# 让第二触在拦网合拢前出手。
 			quick_prob = 0.56 if difficulty == "hard" else (0.40 if difficulty == "normal" else 0.16)
-	elif not bool(ball.is_service) and not match_mode:
-		# 训练模式保留较高比例的二触攻：发球接发后 28–35%、弹反/防守起球后 50–60%，
-		# 让“二触直接攻”在练习里稳定出现（原 0.18 normal 太低，实测 24 轮常为 0 次）。
-		quick_prob = 0.60 if difficulty == "hard" else (0.50 if difficulty == "normal" else 0.25)
-	elif bool(ball.is_service) and not match_mode:
-		# 训练模式允许接发后直接二触攻（用户发球→陪练一传→网前攻手直接打），
-		# 对抗模式仍关闭（官方7 用旧落点接发快攻只有 12 分，见 match_official_2_recap）。
-		quick_prob = 0.35 if difficulty == "hard" else (0.28 if difficulty == "normal" else 0.12)
 	_quick_pass = false
 	var target_x: float = _pass_x
 	var opts := {"desired_peak": 400.0, "min_peak": 280.0, "max_time": 3.5, "min_x": 25.0, "max_x": 880.0}
@@ -1205,12 +1240,12 @@ func _choose_attacker(last_toucher) -> void:
 
 
 func _attacker_role_weight(p) -> float:
-	# 副攻扣球力量/弹跳最好，主攻次之，二传只作奇兵；但不再固定副攻。
+	# 副攻/主攻都作为第三触攻手（回放 Main 42% / Sub 47%）；二传只作奇兵。
 	var name := str(p.player_name)
 	if name == "SubAtker":
-		return 0.30
+		return 0.26 if _main_attack_mode else 0.30
 	if name == "MainAtker":
-		return 0.16
+		return 0.24 if _main_attack_mode else 0.16
 	return -0.25
 
 
@@ -1325,11 +1360,9 @@ func _do_attack(ball) -> void:
 	# 试过 T1 的 move_ball(200) 贴球后方：对三触正常，但快攻时球从深位飞向网前，
 	# 攻手反被带向底线、永远追不上（official36 一触后断链 47 次）；已回退。
 	_move_to(attacker, stand_x, false)
-	if match_mode:
-		# 攻球出手前就把保护者放到 |x|≈120（回放 own_cover 保护点 120），并在攻手起跳时提前起跳。
-		_post_attack_cover([attacker])
-	else:
-		_move_others_home([attacker])
+	# 训练与对抗统一：攻球出手前就把保护者放到 |x|≈120（回放 own_cover 保护点 120），
+	# 并在攻手起跳时提前起跳。
+	_post_attack_cover([attacker])
 
 	var ball_above: float = attacker.global_position.y - ball.global_position.y
 	var low_peak: bool = float(pred.get("max_height", 0.0)) < 430.0
@@ -1442,9 +1475,6 @@ func _do_attack(ball) -> void:
 
 func _compute_attack_plan(attacker, ball) -> void:
 	var _t0: int = Time.get_ticks_usec()
-	if not match_mode:
-		_compute_attack_plan_training(attacker, ball, _t0)
-		return
 	# ---- 对抗模式：按对方拦网/防守站位与触点高度，多目标多风格评估 ----
 	var opps := _opponents()
 	var blockers := _opponent_blockers(ball)
@@ -1663,10 +1693,6 @@ func _net_cross_info(sol: Dictionary, ball) -> Array:
 
 func _opponent_blockers(ball) -> Array:
 	var arr: Array = []
-	if not match_mode:
-		if _trainee_blocking(ball):
-			arr.append(trainee)
-		return arr
 	for p in _opponents():
 		if not is_instance_valid(p):
 			continue
@@ -1683,32 +1709,17 @@ func _opponent_blockers(ball) -> Array:
 func _attack_opts(style: String) -> Dictionary:
 	var opts := {"duration": 2.4}
 	if style == "flat":
-		if difficulty == "easy":
-			opts["prefer_speed"] = 3200.0
-			opts["time_weight"] = 0.8
-			opts["want_angle"] = -4.0
-		elif difficulty == "normal":
-			opts["prefer_speed"] = 4000.0
-			opts["time_weight"] = 0.6
-			opts["want_angle"] = -12.0
-		else:
-			opts["prefer_speed"] = 4700.0
-			opts["time_weight"] = 0.4
-			opts["want_angle"] = -20.0
+		opts["prefer_speed"] = 4700.0
+		opts["time_weight"] = 0.4
+		opts["want_angle"] = -20.0
 	else:
 		opts["duration"] = 2.0
-		if difficulty == "easy":
-			opts["prefer_speed"] = 3400.0
-		elif difficulty == "normal":
-			opts["prefer_speed"] = 4200.0
-		else:
-			opts["prefer_speed"] = 4800.0
+		opts["prefer_speed"] = 4800.0
 		opts["time_weight"] = 0.4
 		opts["want_angle"] = -56.0
-	if match_mode:
-		# 对抗模式用满力角度搜索，把出球速度拉到 4500~6000，压缩防守人移动时间。
-		opts["full_power"] = true
-		opts["max_err_full"] = 100.0 if style == "flat" else 75.0
+	# 训练与对抗统一：满力角度搜索，把出球速度拉到 4500~6000，压缩防守人移动时间。
+	opts["full_power"] = true
+	opts["max_err_full"] = 100.0 if style == "flat" else 75.0
 	return opts
 
 
