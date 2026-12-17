@@ -1074,7 +1074,8 @@ func _stop_training(go_home: bool, open_settings: bool) -> void:
 	_restore_opponents_ai()
 	if was_active and go_home and is_instance_valid(GameCanvs) and Game.is_game_started:
 		_open_settings_after_home = open_settings
-		Game.begin_replay_session()
+		# 不调用 Game.begin_replay_session()：它会把 in_replay_session 置 true，
+		# ReplayRecorder 在 back_title 时会把训练录像当成“回放会话”丢弃；训练录像要能保存。
 		Game.back_title()
 
 
