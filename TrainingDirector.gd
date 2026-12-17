@@ -64,11 +64,17 @@ var _first_touch_air_count := 0
 var _first_touch_total := 0
 var _receive_px := 420.0
 var _quick_x := 0.0
+# 默认用“球下落到 -480 高度时的 x”作为触球站位；BT_BLEND 可设 0~1 用旧插值做 A/B。
+var _blend_override := -1.0
+var _last_touch_x := 0.0
 
 
 func _ready() -> void:
 	_traj = load(get_script().resource_path.get_base_dir().path_join("Trajectory.gd"))
 	_debug = OS.get_environment("CV_BT_DEBUG") == "1"
+	var bs := OS.get_environment("BT_BLEND")
+	if bs != "":
+		_blend_override = float(bs)
 
 
 func setup(p_trainee, p_opponents: Array, p_team, cfg: Dictionary) -> void:
@@ -118,6 +124,7 @@ func reset_for_round() -> void:
 	_first_touch_kind = "ground"
 	_quick_pass = false
 	_second_atk_mode = false
+	_last_touch_x = 0.0
 	_blocker = null
 	_block_active = false
 	_opp_blocked_us = false
@@ -577,6 +584,9 @@ func _assign_others() -> void:
 
 func _first_touch(ball) -> void:
 	_first_touch_total += 1
+	# 记录第一触者触球瞬间的位置：攻手站位/插值必须用这个固定点，
+	# 不能用球.atker 的实时位置（触球后第一触者会跑回站位，位置一直变）。
+	_last_touch_x = float(_receiver.global_position.x)
 	if not _receiver.is_on_floor():
 		_first_touch_air_count += 1
 	_first_touch_time = Time.get_ticks_msec() / 1000.0
@@ -592,8 +602,13 @@ func _first_touch(ball) -> void:
 			# 让第二触在拦网合拢前出手。
 			quick_prob = 0.56 if difficulty == "hard" else (0.40 if difficulty == "normal" else 0.16)
 	elif not bool(ball.is_service) and not match_mode:
-		# 训练模式也保留一定比例的二次球，但不是每球都跳（不 Hijack 弹反练习）。
-		quick_prob = 0.30 if difficulty == "hard" else (0.18 if difficulty == "normal" else 0.08)
+		# 训练模式保留较高比例的二触攻：发球接发后 28–35%、弹反/防守起球后 50–60%，
+		# 让“二触直接攻”在练习里稳定出现（原 0.18 normal 太低，实测 24 轮常为 0 次）。
+		quick_prob = 0.60 if difficulty == "hard" else (0.50 if difficulty == "normal" else 0.25)
+	elif bool(ball.is_service) and not match_mode:
+		# 训练模式允许接发后直接二触攻（用户发球→陪练一传→网前攻手直接打），
+		# 对抗模式仍关闭（官方7 用旧落点接发快攻只有 12 分，见 match_official_2_recap）。
+		quick_prob = 0.35 if difficulty == "hard" else (0.28 if difficulty == "normal" else 0.12)
 	_quick_pass = false
 	var target_x: float = _pass_x
 	var opts := {"desired_peak": 400.0, "min_peak": 280.0, "max_time": 3.5, "min_x": 25.0, "max_x": 880.0}
@@ -618,6 +633,28 @@ func _first_touch(ball) -> void:
 		ball.global_position, ball.velocity, ball.shooter != null,
 		float(_receiver.final_set_force), team_dir, target_x, opts
 	)
+	# 一传失败重试：先退回普通一传目标；再试“球靠本方一侧 110px、低弧”的保守一传。
+	# 低球/近网/拦回球时原目标（220）常比球还靠网，解算器给不出 400 峰值的弧线。
+	if not bool(res.get("ok", false)) and _quick_pass:
+		_quick_pass = false
+		target_x = _pass_x
+		res = _traj.solve_custom_dig(
+			ball.global_position, ball.velocity, ball.shooter != null,
+			float(_receiver.final_set_force), team_dir, target_x,
+			{"desired_peak": 400.0, "min_peak": 280.0, "max_time": 3.5, "min_x": 25.0, "max_x": 880.0}
+		)
+	if not bool(res.get("ok", false)):
+		var alt_x: float = _clamp_own(float(ball.global_position.x) + side * 110.0, 220.0, 360.0)
+		var res2: Dictionary = _traj.solve_custom_dig(
+			ball.global_position, ball.velocity, ball.shooter != null,
+			float(_receiver.final_set_force), team_dir, alt_x,
+			{"desired_peak": 330.0, "min_peak": 160.0, "max_time": 3.8, "min_x": 25.0, "max_x": 880.0}
+		)
+		if bool(res2.get("ok", false)):
+			res = res2
+			target_x = alt_x
+			_pass_x = alt_x
+			_quick_pass = false
 	if bool(res.get("ok", false)):
 		var dir: Vector2 = res["dir"]
 		var length: float = float(res["length"])
@@ -640,7 +677,7 @@ func _do_set(ball) -> void:
 	var last_toucher = ball.atker
 	if _setter == null or not is_instance_valid(_setter) or _setter == last_toucher or _setter.is_hit:
 		_choose_emergency_setter(last_toucher)
-	if _attacker == null or not is_instance_valid(_attacker) or _attacker == last_toucher or _attacker == _setter or _attacker.is_hit:
+	if _attacker == null or not is_instance_valid(_attacker) or _attacker == last_toucher or _attacker.is_hit:
 		_choose_attacker(last_toucher)
 	if _setter == null:
 		return
@@ -655,17 +692,18 @@ func _do_set(ball) -> void:
 
 	# 第二触直接进攻：快攻一传/拦回球后，第二触不再等二传，由网前攻手直接打。
 	var sa = _attacker
-	if sa == null or not is_instance_valid(sa) or sa == last_toucher or sa == _setter \
+	if sa == null or not is_instance_valid(sa) or sa == last_toucher \
 			or sa.is_hit or sa.animation_player.is_playing():
 		sa = _choose_quick_attacker(last_toucher)
-	if sa != null and is_instance_valid(sa) and sa != last_toucher and sa != _setter:
+	if sa != null and is_instance_valid(sa) and sa != last_toucher:
 		var gap_est: float = (Time.get_ticks_msec() / 1000.0 - _first_touch_time) + maxf(t_left, 0.0)
 		var want_second: bool = false
 		if _first_touch_was_service and not _quick_pass and not _opp_blocked_us:
 			want_second = false
 		elif _quick_pass:
 			want_second = true
-		elif _opp_blocked_us and gap_est <= 1.35 and difficulty != "easy":
+		elif _opp_blocked_us and gap_est <= 1.35 and difficulty != "easy" \
+				and float(pred.get("max_height", 0.0)) > 430.0 and -float(ball.global_position.y) > 120.0:
 			want_second = true
 		# 官方21 加“预测最高点>430 才二触攻”把 T2 得分 50→31，已回退；
 		# 低平二触攻虽然有失误，但整体收益更高（官方18 的 41 分来自三触/二触攻）。
@@ -683,6 +721,9 @@ func _do_set(ball) -> void:
 				print("[BT-Director] second_atk decide gap=", gap_est, " px=", px, " attacker=", _attacker.player_name, " quick=", _quick_pass, " t=", Time.get_ticks_msec())
 			return
 	_second_atk_mode = false
+	# 走正常二传时，攻手不能同时是二传；快速二触攻被取消后要重新选攻手/二传。
+	if _attacker == _setter or _attacker == last_toucher or _attacker == null or not is_instance_valid(_attacker):
+		_choose_attacker(last_toucher)
 
 	# 若已排出的一传落点离二传太远，及时换更近的队员组织
 	if not is_nan(tx):
@@ -715,6 +756,7 @@ func _do_set(ball) -> void:
 
 func _second_touch(ball) -> void:
 	_attack_done = false
+	_last_touch_x = float(_setter.global_position.x)
 	var target_x: float = _attack_x
 	if _attacker != null and is_instance_valid(_attacker):
 		# 让球落到攻手附近，而不是让攻手追着球跑。
@@ -727,6 +769,16 @@ func _second_touch(ball) -> void:
 		float(_setter.final_set_force), team_dir, target_x,
 		{"desired_peak": 650.0, "min_peak": 490.0, "max_time": 3.2, "min_x": 60.0, "max_x": 800.0}
 	)
+	# 二传失败重试：低球/近网就降低弧线（峰值 480、下限 220），仍要求落在攻手位；
+	# 实在不行再走安全高球兜底。官方29 的 14 个“二传后无人扣”里有一半来自这里。
+	if not bool(res.get("ok", false)):
+		var res2: Dictionary = _traj.solve_custom_dig(
+			ball.global_position, ball.velocity, ball.shooter != null,
+			float(_setter.final_set_force), team_dir, target_x,
+			{"desired_peak": 480.0, "min_peak": 220.0, "max_time": 3.6, "min_x": 60.0, "max_x": 800.0}
+		)
+		if bool(res2.get("ok", false)):
+			res = res2
 	if bool(res.get("ok", false)):
 		var dir: Vector2 = res["dir"]
 		var length: float = float(res["length"])
@@ -852,6 +904,27 @@ func _choose_attacker_avoiding(exclude: Array) -> void:
 	_attacker = _pick_attacker_scored(exclude)
 
 
+## 预测球下落到目标高度（如 -480）时的 x；若球峰值达不到该高度，取峰值处 x。
+## 攻手站到该 x，球会在身体上方 ~100px 处经过，正好落在挥臂命中圈里。
+func _contact_x_for(ball, target_h: float = 480.0) -> float:
+	var samples: Array = []
+	_traj.simulate(ball.global_position, ball.velocity, _traj.snapshot_forces(ball), {"duration": 3.2, "samples": samples})
+	if samples.is_empty():
+		return float(ball.global_position.x)
+	var peak_idx := 0
+	var peak_h := -INF
+	for i in range(samples.size()):
+		var h: float = -float(samples[i][2])
+		if h > peak_h:
+			peak_h = h
+			peak_idx = i
+	if peak_h >= target_h:
+		for i in range(peak_idx, samples.size()):
+			if -float(samples[i][2]) <= target_h and float(samples[i][4]) > 0.0:
+				return float(samples[i][1])
+	return float(samples[peak_idx][1])
+
+
 func _do_attack(ball) -> void:
 	if _attack_done:
 		return
@@ -880,9 +953,25 @@ func _do_attack(ball) -> void:
 	# 官方24 同配置复测得 28 分（官方18 为 50），批次方差大；再测一次“深位二传插值”
 	# （官方23 得 43），比较均值后再定最终版。
 	var stand_x: float = px
-	if last_toucher != null and is_instance_valid(last_toucher) and last_toucher.team == team \
-			and absf(float(last_toucher.global_position.x)) > 430.0:
-		stand_x = _clamp_own(lerpf(px, float(last_toucher.global_position.x), 0.45), 60.0, 860.0)
+	var is_quick_atk: bool = _second_atk_mode or _quick_pass
+	if _blend_override >= 0.0 and last_toucher != null and is_instance_valid(last_toucher) \
+			and last_toucher.team == team and _last_touch_x != 0.0:
+		stand_x = _clamp_own(lerpf(px, _last_touch_x, _blend_override), 60.0, 860.0)
+	elif is_quick_atk:
+		# 二触快攻：球从第一触者斜飞到近网攻手点，触球点更靠近第一触者；深位一传用 0.45 插值。
+		# 官方35 用这套（深位 0.45/浅位站落点）打出 T2 二触 308 次、仅 12 次一触后断链。
+		if last_toucher != null and is_instance_valid(last_toucher) and last_toucher.team == team \
+				and absf(_last_touch_x) > 430.0:
+			stand_x = _clamp_own(lerpf(px, _last_touch_x, 0.45), 60.0, 860.0)
+		else:
+			stand_x = px
+	else:
+		stand_x = _clamp_own(_contact_x_for(ball, 480.0), 60.0, 860.0)
+	if _debug and Engine.get_physics_frames() % 15 == 0:
+		print("[BT-Director] atk geom pos=", attacker.global_position, " ball=", ball.global_position, " px=", px, " stand=", stand_x, " lt=", (last_toucher.player_name if last_toucher != null else "null"), " ltx=", _last_touch_x, " second=", _second_atk_mode, " blend=", _blend_override)
+	# 地面助跑到“上一触者→落点”55% 的触球点（stand_x）；起跳后（下面）再追球当前 x。
+	# 试过 T1 的 move_ball(200) 贴球后方：对三触正常，但快攻时球从深位飞向网前，
+	# 攻手反被带向底线、永远追不上（official36 一触后断链 47 次）；已回退。
 	_move_to(attacker, stand_x, false)
 	_move_others_home([attacker])
 
@@ -891,7 +980,10 @@ func _do_attack(ball) -> void:
 	if attacker.is_on_floor():
 		# 球还在上升时就起跳（不再等 force 结束/球停止上升），否则起跳太晚，
 		# 触球点会落在 -340~-400 的低位，正好撞上对方网口拦网手。
-		if absf(attacker.global_position.x - stand_x) < 100.0 \
+		# 先跑到触球点再起跳（35px 内），起跳时横向速度已降下来；原来 100px 就跳，
+		# 会带着 500+ 横向速度冲过球（快攻/二传后挥空的主因）。
+		var jump_near: float = 100.0 if is_quick_atk else 45.0
+		if absf(attacker.global_position.x - stand_x) < jump_near \
 				and ball_above > 35.0 and ball_above < attacker.jump_force / 1800.0 \
 				and not attacker.is_hit:
 			var factor: float = clampf(ball_above / (attacker.jump_force / 10000.0), 0.55, 1.0)
@@ -899,6 +991,8 @@ func _do_attack(ball) -> void:
 			if _debug:
 				print("[BT-Director] jump pos=", attacker.global_position, " ball=", ball.global_position, " above=", ball_above, " factor=", factor, " can_dash=", attacker.can_dash, " vx=", attacker.velocity.x)
 	else:
+		# 起跳后留在触球点附近等球过顶，不再横向追球：追球会和球同向/反向交叉，
+		# 在 dx 60~80 时球已经下坠；站定后球会从头顶经过，dx 自然收进 55px 窗口。
 		_move_to(attacker, stand_x, false)
 		# 空中上冲（二段跳）够更高击球点；球在身下时才下冲追球。
 		if attacker.can_dash and not attacker.is_hit:
@@ -912,11 +1006,18 @@ func _do_attack(ball) -> void:
 	# 扣球方案提前算好（球还在上升/刚过高点时），出手帧只发指令，
 	# 不在可扣到的瞬间跑耗时解算，避免手机卡顿导致挥空。
 	# 必须等球到高点/开始下落再挥臂：v5 在球上升段就按（球还在往上跑），挥臂追不上，
-	# 出现“指令发了但没碰到球、球直接落地”的空挥。can_spike 保证球已进入挥臂圈。
+	# 出现“指令发了但没碰到球、球直接落地”的空挥。can_spike 只是“球在检查圈内”，
+	# 检查圈比挥臂命中圈大；在圈边就按会挥空、球直接落下（训练/对抗里的“二传后无人扣”）。
+	# 等球到人身前 ~55px 且高于身体再按（对比成功样本：hit3 dx 中位 43、球在身体上方 103px）。
+	var press_dx: float = absf(float(ball.global_position.x) - float(attacker.global_position.x))
+	var press_above: float = float(attacker.global_position.y) - float(ball.global_position.y)
 	var press_ok: bool = not attacker.animation_player.is_playing() and not attacker.is_hit \
 		and attacker.can_spike and float(attacker.ball_dis) <= 245.0 \
 		and -float(ball.global_position.y) > float(Game.web_height) + 30.0 \
 		and float(ball.velocity.y) > -160.0
+	if not is_quick_atk:
+		# 三触高球：等球到人身前且高于身体 30~120px 再按，避免在检查圈边缘挥空。
+		press_ok = press_ok and press_dx <= 55.0 and press_above >= 30.0 and press_above <= 115.0
 	if press_ok:
 		# 在可扣到的这一帧用当前球状态现算（原来提前 0.2~0.4s 预演，球已经下坠了
 		# 100~200px，落点/过网点全算偏，所以经常下网或砸在拦网手上）。
@@ -938,7 +1039,7 @@ func _do_attack(ball) -> void:
 		_we_attacked = true
 		_second_atk_mode = false
 	elif _debug and Engine.get_physics_frames() % 12 == 0:
-		print("[BT-Director] attack wait pos=", attacker.global_position, " ball=", ball.global_position, " above=", ball_above, " floor=", attacker.is_on_floor(), " can_spike=", attacker.can_spike, " dis=", attacker.ball_dis, " anim=", attacker.animation_player.is_playing(), " plan=", _plan_ready)
+		print("[BT-Director] attack wait pos=", attacker.global_position, " ball=", ball.global_position, " above=", ball_above, " floor=", attacker.is_on_floor(), " can_spike=", attacker.can_spike, " dis=", attacker.ball_dis, " anim=", attacker.animation_player.is_playing(), " plan=", _plan_ready, " stand=", stand_x)
 
 
 func _compute_attack_plan(attacker, ball) -> void:
