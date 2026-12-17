@@ -389,12 +389,66 @@ static func solve_spike(player, ball, target_x: float, style: String = "flat", o
 		angles = [-60.0, -30.0]
 	else:
 		angles = [-20.0, -4.0, 12.0]
+	if opts.has("angles"):
+		angles = opts["angles"]
 	var duration: float = float(opts.get("duration", 2.4))
 	var search_dur: float = duration + 0.25
 	var max_err: float = float(opts.get("max_err", 48.0))
 	var prefer_speed: float = float(opts.get("prefer_speed", 2500.0))
 	var time_weight: float = float(opts.get("time_weight", 4.0))
 	var best := {}
+	# 满力角度搜索：先找“满力（power=1.0）能落在目标附近”的俯角。
+	# 原实现固定 [-20,-4,12] 再二分降力，深区球会被迫降到 0.5~0.7 力度，
+	# 出球慢、给防守人 0.35s+ 移动时间；满力 + 更陡俯角才能打出 5000+ 的深区快球。
+	if bool(opts.get("full_power", false)):
+		var fp_angles: Array = opts.get("power_angles", [-72.0, -62.0, -54.0, -46.0, -39.0, -33.0, -27.0, -21.0, -15.0, -8.0, 0.0, 10.0, 20.0])
+		var want_angle0: float = float(opts.get("want_angle", 14.0 if style != "kill" else -56.0))
+		var max_err_full: float = float(opts.get("max_err_full", 95.0))
+		var want_speed0: float = float(opts.get("prefer_speed", 4000.0))
+		var best_fp := {}
+		var best_fp_score := INF
+		for ang in fp_angles:
+			var rad0 := deg_to_rad(float(ang))
+			var unit0 := Vector2(team_dir * cos(rad0), -sin(rad0)).normalized()
+			var r0: Dictionary = predict_spike_custom(player, ball, unit0, {"duration": search_dur})
+			if bool(r0.get("hit_net", false)):
+				continue
+			var lx0 = r0.get("landing_x", NAN)
+			if lx0 == null or is_nan(float(lx0)):
+				continue
+			if float(lx0) * team_dir < 20.0 or absf(float(lx0)) > 895.0:
+				continue
+			var err0: float = absf(float(lx0) - target_x)
+			if err0 > max_err_full:
+				continue
+			var t0: float = float(r0.get("landing_time", duration))
+			if t0 > duration + 0.12:
+				continue
+			var spd0: float = float(r0.get("landing_speed", 0.0))
+			# 误差优先、其次速度/时间；角度只做轻惩罚，避免为追平角度而牺牲球速。
+			var sc0: float = err0 * 1.2 + t0 * time_weight * 0.5 + absf(float(ang) - want_angle0) * 0.25 \
+				+ absf(spd0 - want_speed0) * 0.02 + maxf(0.0, 2400.0 - spd0) * 0.8
+			if sc0 < best_fp_score:
+				best_fp_score = sc0
+				best_fp = {"ang": float(ang), "dir": unit0, "lx": float(lx0), "spd": spd0, "t": t0, "score": sc0}
+		if not best_fp.is_empty():
+			var final_samples: Array = []
+			var final_res: Dictionary = predict_spike_custom(player, ball, Vector2(best_fp["dir"]), {"duration": search_dur, "samples": final_samples})
+			if not bool(final_res.get("hit_net", false)):
+				return {
+					"ok": true,
+					"dir": Vector2(best_fp["dir"]),
+					"power": 1.0,
+					"angle": float(best_fp["ang"]),
+					"landing_x": float(final_res.get("landing_x", best_fp["lx"])),
+					"landing_speed": float(final_res.get("landing_speed", best_fp["spd"])),
+					"time": float(final_res.get("landing_time", best_fp["t"])),
+					"peak": float(final_res.get("max_height", 0.0)),
+					"hit_net": false,
+					"score": best_fp_score,
+					"res": final_res,
+					"samples": final_samples,
+				}
 
 	for ang in angles:
 		var rad := deg_to_rad(float(ang))
@@ -460,9 +514,8 @@ static func solve_spike(player, ball, target_x: float, style: String = "flat", o
 				"res": res,
 				"samples": samples,
 			}
-			# 第一个满足“过网 + 落点误差 + 球速/飞行时间”的角度就直接用，
-			# 不再把其余角度全部预演一遍（这是扣球卡顿的主要来源）。
-			break
+			# 不再找到第一个有效角度就 break：所有角度都参与打分，
+			# 这样 want_angle/prefer_speed 才真正生效，球路也不再固定。
 	if not best.is_empty():
 		return best
 	return {"ok": false, "dir": Vector2(team_dir, -0.2).normalized() * 0.8, "power": 0.8, "angle": 0.0,
