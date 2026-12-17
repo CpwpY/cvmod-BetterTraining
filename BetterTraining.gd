@@ -881,11 +881,17 @@ func _tick_helpers(ball) -> void:
 	var landing_x: float = NAN
 	var active_loose: bool = ball.belonging == _trainee_team and not bool(ball.is_service) \
 		and not bool(ball.disable) and not bool(ball.is_falled) and bool(_trainee.is_hit)
+	# 对方来球（陪练扣球/处理球）飞向我方半场：己方人机要像正常队伍一样在地面接一传。
+	# 只接“不在真人 trainee 防守区”的球；落点在 trainee 附近 200px 内仍留给 trainee 弹反/接球。
+	var incoming: bool = ball.belonging != _trainee_team and not bool(ball.is_service) \
+		and not bool(ball.disable) and not bool(ball.is_falled) and not bool(_trainee.is_hit) \
+		and ball.atker != null and is_instance_valid(ball.atker) and ball.atker.team == _opp_team
 	# 只在球回到我方半场（或贴网）时才预演落点；球飞向对方半场时不再每 3 帧重算。
 	var near_own: bool = float(ball.global_position.x) * ps > -40.0
-	if active_loose:
+	var want_pred: bool = active_loose or (incoming and (float(ball.velocity.x) * ps > 0.0 or near_own))
+	if want_pred:
 		var frame: int = Engine.get_physics_frames()
-		if near_own and (_helper_pred_frame < 0 or frame - _helper_pred_frame >= 6):
+		if (_helper_pred_frame < 0 or frame - _helper_pred_frame >= 6):
 			_helper_pred_frame = frame
 			_helper_pred_lx = NAN
 			var pred = _traj_script.predict_ball(ball)
@@ -898,7 +904,9 @@ func _tick_helpers(ball) -> void:
 		_helper_pred_frame = -1
 		_helper_pred_lx = NAN
 	var need_rescue: bool = active_loose and near_own and (is_nan(landing_x) or landing_x * ps > 0.0)
-	if need_rescue:
+	var need_first_touch: bool = incoming and not is_nan(landing_x) and landing_x * ps > 0.0 \
+		and absf(landing_x - float(_trainee.global_position.x)) > 200.0
+	if need_rescue or need_first_touch:
 		var tx: float = landing_x if not is_nan(landing_x) else float(ball.global_position.x)
 		tx = ps * clampf(ps * tx, 30.0, 870.0)
 		var best = null
@@ -921,9 +929,12 @@ func _tick_helpers(ball) -> void:
 				_helper_move(p, _helper_reserve_x(p), true)
 		var frame_now: int = Engine.get_physics_frames()
 		var can_try: bool = frame_now - _helper_last_dig_frame >= 6 or best != _helper_last_dig_helper
-		if best != null and best.is_in_atk_area and best.is_ball_in_area and not best.is_hit and not best.is_dig_cd and can_try:
+		if best != null and best.is_on_floor() and best.is_in_atk_area and best.is_ball_in_area \
+				and not best.is_hit and not best.is_dig_cd and can_try:
 			_helper_last_dig_frame = frame_now
 			_helper_last_dig_helper = best
+			if need_first_touch and OS.get_environment("CV_BT_DEBUG") == "1":
+				print(TAG, " helper first-touch ground ", best.player_name, " ball=", ball.global_position, " land=", landing_x)
 			_helper_rescue_dig(best, ball)
 	else:
 		for p in _helpers:
