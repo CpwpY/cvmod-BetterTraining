@@ -89,6 +89,8 @@ var _setter_touch_frame := -1
 var _early_after_enabled := false
 var _cover_player = null
 var _main_attack_mode := false
+var _setter_atk_prob := 0.0
+var _setter_attack_pending := false
 var _early_jump_lead := 0.5
 # 发球策略：match_mode 下由 director 接管 T2 发球（BT_SERVE=1）；默认 false 回退原版 service。
 var _bt_serve := false
@@ -124,7 +126,12 @@ func _ready() -> void:
 	# 冲刺扣（official52 3-0、54 3-1、55 3-0、56 2-3）。加了 BT_EARLY_JUMP=1 可继续做 A/B。
 	_early_jump_enabled = OS.get_environment("BT_EARLY_JUMP") == "1"
 	_early_after_enabled = OS.get_environment("BT_EARLY_AFTER") == "1"
+	# 主攻参与实验（BT_MAIN_ATK=1）：Sub 守深区接发、Main 第三触；默认关闭，
+	# 因为默认打开时 setter→Main 的第三触失配很多（训练 sys 27），先保留稳定接发分配。
 	_main_attack_mode = OS.get_environment("BT_MAIN_ATK") == "1"
+	var sa_prob := OS.get_environment("BT_SETTER_ATK")
+	if not sa_prob.is_empty():
+		_setter_atk_prob = clampf(float(sa_prob), 0.0, 1.0)
 	var ja := OS.get_environment("BT_JUMP_ABOVE")
 	if ja != "":
 		_jump_above_limit = float(ja)
@@ -196,6 +203,7 @@ func reset_for_round() -> void:
 	_early_jump_x = 0.0
 	_setter_touch_frame = -1
 	_cover_player = null
+	_setter_attack_pending = false
 	_serve_tossed = false
 	_serve_jumped = false
 
@@ -449,6 +457,16 @@ func _move_to(p, target_x: float, allow_dash: bool = true) -> void:
 func _home_x(p) -> float:
 	# 防守站位按角色拉开纵深，而不是全队回到同一条线上。
 	var name := str(p.player_name)
+	if _main_attack_mode:
+		# 主攻参与模式（默认）：Sub 守深区负责第一触（回放 Sub 第一触 72%），
+		# Main 站中场/网前准备第三触，Second 在 260 组织；这样 Sub 接发时 Main 就是第三触攻手。
+		if name == "SecondAtker":
+			return side * 260.0
+		if name == "MainAtker":
+			return side * 320.0
+		if name == "SubAtker":
+			return side * 540.0
+		return side * float(p.default_pos)
 	if name == "SecondAtker":
 		return side * 260.0
 	if name == "SubAtker":
@@ -647,6 +665,7 @@ func _do_receive(ball) -> void:
 	if not _incoming_active:
 		_incoming_active = true
 		_pending_serve_receive = bool(ball.is_service)
+		_setter_attack_pending = randf() < _setter_atk_prob
 		_pick_roles(px, bool(ball.is_service))
 	else:
 		# 落点预测变化较大时换更近的接应
@@ -894,7 +913,7 @@ func _assign_others() -> void:
 			elif str(p.player_name) == "SubAtker":
 				sub_p = p
 		if main_p != null and sub_p != null:
-			if randf() < (0.60 if _main_attack_mode else 0.82):
+			if randf() < (0.55 if _main_attack_mode else 0.82):
 				_attacker = sub_p
 				_setter = main_p
 			else:
@@ -1077,6 +1096,31 @@ func _do_set(ball) -> void:
 		return
 
 	# 第二触直接进攻：快攻一传/拦回球后，第二触不再等二传，由网前攻手直接打。
+	# 二传自己的二触进攻已在 _do_receive 的 setter_quick 通道里把快攻一传直接送到网前；
+	# 这里不再用普通二传位的球硬起跳（会等到落地前才按，且容易失配）。
+	# 二传二触进攻（二传自己打二次球/探头）：球进二传拍击区那一帧直接 atk_rpc，
+	# 不走起跳/挥臂窗口（二传站位不是第三触攻手的起跳位，走 _do_attack 会一直等到球落地）。
+	if _setter_attack_pending and _setter != null and is_instance_valid(_setter) \
+			and str(_setter.player_name) == "SecondAtker" and _setter != last_toucher \
+			and not _setter.is_hit and not _setter.animation_player.is_playing() \
+			and _setter.is_in_atk_area and _setter.is_ball_in_area \
+			and -float(ball.global_position.y) > 180.0 and -float(ball.global_position.y) < 650.0:
+		_setter_attack_pending = false
+		_attacker = _setter
+		_second_atk_mode = true
+		_plan_ready = false
+		_plan_dir = Vector2.ZERO
+		_compute_attack_plan(_setter, ball)
+		if _plan_ready:
+			_setter.atk_rpc(0, _plan_dir)
+		else:
+			_setter.atk_rpc(ATK_NORMAL)
+		_second_atk_mode = false
+		_attack_done = true
+		_we_attacked = true
+		if _debug:
+			print("[BT-Director] setter second attack f=", Engine.get_physics_frames(), " pos=", _setter.global_position, " ball=", ball.global_position, " plan=", _plan_ready, " style=", _plan_style)
+		return
 	var sa = _attacker
 	if sa == null or not is_instance_valid(sa) or sa == last_toucher \
 			or sa.is_hit or sa.animation_player.is_playing():
@@ -1243,9 +1287,9 @@ func _attacker_role_weight(p) -> float:
 	# 副攻/主攻都作为第三触攻手（回放 Main 42% / Sub 47%）；二传只作奇兵。
 	var name := str(p.player_name)
 	if name == "SubAtker":
-		return 0.26 if _main_attack_mode else 0.30
+		return 0.25 if _main_attack_mode else 0.30
 	if name == "MainAtker":
-		return 0.24 if _main_attack_mode else 0.16
+		return 0.25 if _main_attack_mode else 0.16
 	return -0.25
 
 
@@ -1315,9 +1359,12 @@ func _do_attack(ball) -> void:
 	if _attack_done:
 		return
 	var last_toucher = ball.atker
-	if _attacker == null or not is_instance_valid(_attacker) or _attacker == last_toucher \
-			or (_attacker == _setter and _ft_attack_mode == "") \
-			or _attacker.is_hit or _attacker.animation_player.is_playing():
+	if _debug and _second_atk_mode:
+		print("[BT-Director] attack2nd enter attacker=", (_attacker.player_name if _attacker != null and is_instance_valid(_attacker) else "null"), " setter=", (_setter.player_name if _setter != null and is_instance_valid(_setter) else "null"), " last=", (last_toucher.player_name if last_toucher != null else "null"), " hit=", ball.hit_times, " bt=", _our_touches(ball), " hitflag=", (_attacker.is_hit if _attacker != null and is_instance_valid(_attacker) else true), " anim=", (_attacker.animation_player.is_playing() if _attacker != null and is_instance_valid(_attacker) else true))
+	var setter_self_attack: bool = _second_atk_mode and _attacker != null and is_instance_valid(_attacker) and _attacker == _setter
+	if not setter_self_attack and (_attacker == null or not is_instance_valid(_attacker) or _attacker == last_toucher \
+			or (_attacker == _setter and _ft_attack_mode == "" and not _second_atk_mode) \
+			or _attacker.is_hit or _attacker.animation_player.is_playing()):
 		if _second_atk_mode:
 			_attacker = _choose_quick_attacker(last_toucher)
 		if _attacker == null or not is_instance_valid(_attacker) or _attacker == last_toucher or _attacker.is_hit \
@@ -1395,7 +1442,7 @@ func _do_attack(ball) -> void:
 				and Engine.get_physics_frames() < _setter_touch_frame + 10
 		# 普通三触等高球：等球升到接近击球点再跳（球还在低位上升就跳会弱跳/落地/二次跳，
 		# 最后在低触点挥臂 = “扣球对不上点”）；二触快攻/探头/补扣才允许早跳。
-		var min_jump_above: float = 35.0 if is_quick_atk else 330.0
+		var min_jump_above: float = 35.0 if _ft_attack_mode != "" else (120.0 if is_quick_atk else 330.0)
 		if not wait_early_ms and absf(attacker.global_position.x - stand_x) < jump_near \
 				and ball_above > min_jump_above and ball_above < jump_above_lim \
 				and not attacker.is_hit:
@@ -1434,18 +1481,31 @@ func _do_attack(ball) -> void:
 	# 等球到人身前 ~55px 且高于身体再按（对比成功样本：hit3 dx 中位 43、球在身体上方 103px）。
 	var press_dx: float = absf(float(ball.global_position.x) - float(attacker.global_position.x))
 	var press_above: float = float(attacker.global_position.y) - float(ball.global_position.y)
-	var min_press_h: float = 90.0 if _ft_attack_mode != "" else float(Game.web_height) + 30.0
+	var setter_dump: bool = _second_atk_mode and attacker == _setter
+	var min_press_h: float = 90.0 if _ft_attack_mode != "" else (float(Game.web_height) + 110.0 if is_quick_atk else float(Game.web_height) + 30.0)
 	var press_ok: bool = not attacker.animation_player.is_playing() and not attacker.is_hit \
 		and attacker.can_spike and float(attacker.ball_dis) <= 245.0 \
 		and -float(ball.global_position.y) > min_press_h \
 		and float(ball.velocity.y) > -160.0 and _react_ready()
-	if not is_quick_atk:
+	if setter_dump:
+		# 二传自己二触进攻用更宽松的窗口：二传的起跳/站位本来不是按第三触攻手的节奏排的，
+		# 严格窗口会一直等到落地前才按甚至按不出（之前 Second 二触进攻 0 次）；只要球在
+		# 检查圈内、离身体够近就按，方向由 _compute_attack_plan 选。
+		press_ok = not attacker.animation_player.is_playing() and not attacker.is_hit \
+			and attacker.can_spike and float(attacker.ball_dis) <= 245.0 \
+			and -float(ball.global_position.y) > 260.0 \
+			and press_dx <= 55.0 and press_above >= 40.0 and press_above <= 130.0 and _react_ready()
+	elif not is_quick_atk:
 		# 三触高球：等球到人身前且高于身体 30~120px 再按，避免在检查圈边缘挥空。
 		# 提前起跳 + 二段跳后，人的最高点可以贴到球的高度（press_above≈0）；此时不能再要求
 		# 球高于身体 30px，否则永远不按（early-jump 挥空的主因）。允许 -20..115。
 		# 低平球（low_peak）也不再跳过窗口：跳过会让球在身体上方 160px 时就按，看起来“对不上点”。
 		var min_above: float = -20.0 if _early_jump_done else 30.0
-		press_ok = press_ok and press_dx <= 55.0 and press_above >= min_above and press_above <= 115.0
+		press_ok = press_ok and press_dx <= 55.0 and press_above >= min_above and press_above <= 110.0
+	elif _ft_attack_mode == "":
+		# 二触快攻：二传/攻手起跳后球在身体上方 40–170px、水平差 ≤55px 再按；
+		# 之前上限 120 会把二传二触压到落地前 254px 的低点才按（看起来对不上点）。
+		press_ok = press_ok and press_dx <= 60.0 and press_above >= 40.0 and press_above <= 220.0
 	if press_ok:
 		# 冲刺扣（正确语义）：扣球前一刻朝对方半场冲刺（原版 AI_atk 的 dash_team），
 		# 提升 velocity.x → final_spike_force 里的 (team_dir*vx/1200) 项，出球更快；
@@ -1461,7 +1521,7 @@ func _do_attack(ball) -> void:
 		_compute_attack_plan(attacker, ball)
 		if _plan_ready:
 			if _debug:
-				print("[BT-Director] attack CUSTOM f=", Engine.get_physics_frames(), " can_dash=", attacker.can_dash, " plan=", _plan_dir, " style=", _plan_style, " target=", _plan_target, " net_y=", _plan_net_y, " pos=", attacker.global_position, " ball=", ball.global_position)
+				print("[BT-Director] attack CUSTOM f=", Engine.get_physics_frames(), " att=", attacker.player_name, " can_dash=", attacker.can_dash, " plan=", _plan_dir, " style=", _plan_style, " target=", _plan_target, " net_y=", _plan_net_y, " pos=", attacker.global_position, " ball=", ball.global_position)
 			attacker.atk_rpc(0, _plan_dir)
 		else:
 			if _debug:
