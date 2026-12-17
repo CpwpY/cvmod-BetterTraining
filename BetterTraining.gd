@@ -1303,6 +1303,8 @@ func _resolve_round_end() -> void:
 		_toast("发球失误，重发", Color(0.8, 0.85, 1.0))
 	elif outcome == "system":
 		_system_errors += 1
+		if OS.get_environment("CV_BT_DEBUG") == "1":
+			print(TAG, " SYSTEM_RESEND last_team=", last_team_id, " lx=", lx, " on_player_side=", on_player_side, " in_court=", in_court, " ball=", ball.global_position, " was_service=", was_service, " atker=", (ball.atker.player_name if ball.atker != null else "null"), " hit=", ball.hit_times)
 		if _opp_opportunity_active and not _opp_other_touch:
 			_opportunities = maxi(0, _opportunities - 1)
 		_opp_opportunity_active = false
