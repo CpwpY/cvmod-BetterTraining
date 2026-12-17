@@ -125,6 +125,10 @@ var _hint_pred_lx := NAN
 var _hint_pred_counter := 0
 var _helper_pred_lx := NAN
 var _helper_pred_frame := -1
+var _helper_last_dig_frame := -1
+var _helper_last_dig_helper = null
+var _helper_perf_usec := 0
+var _helper_perf_frames := 0
 
 
 # ============================ 生命周期 ============================
@@ -868,6 +872,7 @@ func _helper_move(p, target_x: float, allow_dash: bool = true) -> void:
 func _tick_helpers(ball) -> void:
 	if _helpers.is_empty() or _traj_script == null:
 		return
+	var _perf_t0: int = Time.get_ticks_usec()
 	var ps: float = -float(_trainee.team_dir)
 	for p in _helpers:
 		if p != null and is_instance_valid(p):
@@ -876,9 +881,11 @@ func _tick_helpers(ball) -> void:
 	var landing_x: float = NAN
 	var active_loose: bool = ball.belonging == _trainee_team and not bool(ball.is_service) \
 		and not bool(ball.disable) and not bool(ball.is_falled) and bool(_trainee.is_hit)
+	# 只在球回到我方半场（或贴网）时才预演落点；球飞向对方半场时不再每 3 帧重算。
+	var near_own: bool = float(ball.global_position.x) * ps > -40.0
 	if active_loose:
 		var frame: int = Engine.get_physics_frames()
-		if _helper_pred_frame < 0 or frame - _helper_pred_frame >= 3:
+		if near_own and (_helper_pred_frame < 0 or frame - _helper_pred_frame >= 6):
 			_helper_pred_frame = frame
 			_helper_pred_lx = NAN
 			var pred = _traj_script.predict_ball(ball)
@@ -890,7 +897,7 @@ func _tick_helpers(ball) -> void:
 	else:
 		_helper_pred_frame = -1
 		_helper_pred_lx = NAN
-	var need_rescue: bool = active_loose and (is_nan(landing_x) or landing_x * ps > 0.0)
+	var need_rescue: bool = active_loose and near_own and (is_nan(landing_x) or landing_x * ps > 0.0)
 	if need_rescue:
 		var tx: float = landing_x if not is_nan(landing_x) else float(ball.global_position.x)
 		tx = ps * clampf(ps * tx, 30.0, 870.0)
@@ -912,12 +919,23 @@ func _tick_helpers(ball) -> void:
 				_helper_move(p, tx, true)
 			else:
 				_helper_move(p, _helper_reserve_x(p), true)
-		if best != null and best.is_in_atk_area and best.is_ball_in_area and not best.is_hit and not best.is_dig_cd:
+		var frame_now: int = Engine.get_physics_frames()
+		var can_try: bool = frame_now - _helper_last_dig_frame >= 6 or best != _helper_last_dig_helper
+		if best != null and best.is_in_atk_area and best.is_ball_in_area and not best.is_hit and not best.is_dig_cd and can_try:
+			_helper_last_dig_frame = frame_now
+			_helper_last_dig_helper = best
 			_helper_rescue_dig(best, ball)
 	else:
 		for p in _helpers:
 			if p != null and is_instance_valid(p):
 				_helper_move(p, _helper_reserve_x(p), true)
+	_helper_perf_usec += Time.get_ticks_usec() - _perf_t0
+	_helper_perf_frames += 1
+	if _helper_perf_frames >= 120:
+		if OS.get_environment("CV_BT_PERF") == "1":
+			print(TAG, " helper perf avg_us=", "%.1f" % (float(_helper_perf_usec) / float(_helper_perf_frames)), " frames=", _helper_perf_frames)
+		_helper_perf_usec = 0
+		_helper_perf_frames = 0
 
 
 func _helper_rescue_dig(helper, ball) -> void:
@@ -925,12 +943,13 @@ func _helper_rescue_dig(helper, ball) -> void:
 	var sign_opp: float = -ps
 	# 尽量送到对方后场：陪练从后场接发/组织，攻手能拿到足够高的击球点，
 	# 扣球线路和速度才和正常发球接发后的进攻一致。
-	for mag in [780.0, 620.0, 460.0, 300.0, 160.0]:
+	# 每帧只试 2 个目标（原来同帧 5 次完整预演是卡顿主因），其余交给下一帧/安全球。
+	for mag in [780.0, 320.0]:
 		var target_x: float = sign_opp * float(mag)
 		var res = _traj_script.solve_custom_dig(
 			ball.global_position, ball.velocity, ball.shooter != null,
 			float(helper.final_set_force), float(helper.team_dir), target_x,
-			{"desired_peak": 220.0, "min_peak": 100.0, "max_time": 3.8, "min_x": 30.0, "max_x": 880.0}
+			{"desired_peak": 240.0, "min_peak": 100.0, "max_time": 2.9, "min_x": 30.0, "max_x": 880.0}
 		)
 		if res is Dictionary and bool(res.get("ok", false)):
 			# 只有球已经越过球网落在对面半场才算成功送过网
@@ -941,7 +960,9 @@ func _helper_rescue_dig(helper, ball) -> void:
 				return
 	if OS.get_environment("CV_BT_DEBUG") == "1":
 		print(TAG, " helper rescue solver failed ", helper.player_name, " pos=", helper.global_position, " ball=", ball.global_position)
-	helper.dig_rpc(1)
+	# 兜底不再用 DIG_ATK（攻击动作把球直接打过网）；改安全高球往对方方向，
+	# 过网/留本方都由同一套真实物理决定，符合“任何兜底不得变成第二触直接过网”。
+	helper.dig_rpc(0, false, Vector2(sign_opp * 0.45, -0.90).normalized(), 0.70)
 
 
 func _reset_session_stats() -> void:
