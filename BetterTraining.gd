@@ -98,6 +98,7 @@ var _parries := 0
 var _opportunities := 0
 var _other_digs := 0
 var _protects := 0
+var _perfect_blocks := 0
 var _misses := 0
 var _system_errors := 0
 var _serve_errors := 0
@@ -115,6 +116,7 @@ var _opp_early_press_count := 0
 var _opp_press_reason := ""
 var _opp_in_range_seen := false
 var _opp_other_touch := false
+var _defend_counted_perfect_frame := -1
 var _opp_spike_pending := false
 var _opp_spike_player = null
 var _waiting_round_reset := false
@@ -857,6 +859,13 @@ func _helper_reserve_x(p) -> float:
 	return ps * 780.0
 
 
+## 0.72.10 起，完美拦网成功后球有 0.6s 不能垫球的锁；旧版无此方法。
+func _dig_locked(ball) -> bool:
+	return ball != null and is_instance_valid(ball) \
+		and ball.has_method("is_perfect_block_dig_locked") \
+		and bool(ball.is_perfect_block_dig_locked())
+
+
 func _helper_move(p, target_x: float, allow_dash: bool = true) -> void:
 	if p == null or not is_instance_valid(p):
 		return
@@ -930,7 +939,7 @@ func _tick_helpers(ball) -> void:
 		var frame_now: int = Engine.get_physics_frames()
 		var can_try: bool = frame_now - _helper_last_dig_frame >= 6 or best != _helper_last_dig_helper
 		if best != null and best.is_on_floor() and best.is_in_atk_area and best.is_ball_in_area \
-				and not best.is_hit and not best.is_dig_cd and can_try:
+				and not best.is_hit and not best.is_dig_cd and can_try and not _dig_locked(ball):
 			_helper_last_dig_frame = frame_now
 			_helper_last_dig_helper = best
 			if need_first_touch and OS.get_environment("CV_BT_DEBUG") == "1":
@@ -950,6 +959,8 @@ func _tick_helpers(ball) -> void:
 
 
 func _helper_rescue_dig(helper, ball) -> void:
+	if _dig_locked(ball):
+		return
 	var ps: float = -float(_trainee.team_dir)
 	var sign_opp: float = -ps
 	# 尽量送到对方后场：陪练从后场接发/组织，攻手能拿到足够高的击球点，
@@ -983,6 +994,7 @@ func _reset_session_stats() -> void:
 	_opportunities = 0
 	_other_digs = 0
 	_protects = 0
+	_perfect_blocks = 0
 	_misses = 0
 	_system_errors = 0
 	_serve_errors = 0
@@ -990,6 +1002,7 @@ func _reset_session_stats() -> void:
 	_best_combo = 0
 	_reaction_total = 0.0
 	_reaction_count = 0
+	_defend_counted_perfect_frame = -1
 	_reasons = {}
 	for key in REASON_KEYS:
 		_reasons[key] = 0
@@ -1001,6 +1014,8 @@ func _connect_signals() -> void:
 		_add_conn(_trainee.on_atk_add_force, _on_trainee_atk_force)
 		_add_conn(_trainee.on_player_dig, _on_trainee_dig)
 		_add_conn(_trainee.on_defended, _on_trainee_defended)
+		if _trainee.has_signal("on_perfect_block_result"):
+			_add_conn(_trainee.on_perfect_block_result, _on_trainee_perfect_block)
 	for p in _opponents:
 		if p != null and is_instance_valid(p):
 			_add_conn(p.on_atk_add_force, _on_opponent_atk_force.bind(p))
@@ -1150,8 +1165,23 @@ func _on_trainee_defended() -> void:
 	if ball == null or bool(ball.is_service):
 		return
 	_protects += 1
+	# 完美拦网同样先发 on_defended；记下帧号，待随后的 on_perfect_block_result(true) 转为“完美拦网”。
+	_defend_counted_perfect_frame = Engine.get_physics_frames()
 	if _opp_opportunity_active:
 		_opp_other_touch = true
+	_refresh_hud()
+
+
+## 0.72.10 原生完美拦网是防守成功，不算攻球弹反（cur_atk_value 不会变 5000000）。
+## 不把它计入 _parries；将同一次碰撞中 on_defended 先记的保护改记到独立的完美拦网，避免双计。
+func _on_trainee_perfect_block(success: bool) -> void:
+	if not _session_active or not success:
+		return
+	_suppress_slowmo()
+	if _defend_counted_perfect_frame == Engine.get_physics_frames():
+		_protects = maxi(0, _protects - 1)
+		_defend_counted_perfect_frame = -1
+	_perfect_blocks += 1
 	_refresh_hud()
 
 
@@ -1519,7 +1549,7 @@ func _refresh_hud() -> void:
 	if _opportunities > 0:
 		rate = "%d%%" % int(round(100.0 * float(_parries) / float(_opportunities)))
 	_lbl_parry.text = "弹反成功 %d / 机会 %d（%s）" % [_parries, _opportunities, rate]
-	_lbl_other.text = "其他接法：空摘 %d ｜ 保护 %d ｜ 未弹反 %d" % [_other_digs, _protects, maxi(0, _opportunities - _parries)]
+	_lbl_other.text = "其他接法：空摘 %d ｜ 保护 %d ｜ 完美拦网 %d ｜ 未弹反 %d" % [_other_digs, _protects, _perfect_blocks, maxi(0, _opportunities - _parries)]
 	var avg := "--"
 	if _reaction_count > 0:
 		avg = "%d ms" % int(round(_reaction_total / float(_reaction_count)))
@@ -1639,7 +1669,7 @@ func _show_summary(reason: String) -> void:
 		"目标：%s ｜ 难度：%s ｜ 角色：%s" % [_goal_text(), DIFF_LABELS[max(0, DIFF_KEYS.find(_difficulty))], OWN_ROLE_LABELS[max(0, OWN_ROLE_KEYS.find(_own_role))]],
 		"本组最高连弹：%d（本地最佳：%d）" % [_best_combo, int(_cfg.get("best_combo", 0))],
 		"弹反成功：%d / 机会 %d（%s）" % [_parries, _opportunities, rate],
-		"其他接法：空摘 %d ｜ 保护 %d" % [_other_digs, _protects],
+		"其他接法：空摘 %d ｜ 保护 %d ｜ 完美拦网 %d" % [_other_digs, _protects, _perfect_blocks],
 		"平均反应：%s" % avg,
 		"失误：%d 次 ｜ 按早 %d · 按晚 %d · 没到位 %d · 没按 %d · 打飞 %d" % [
 			_misses, int(_reasons.get("early", 0)), int(_reasons.get("late", 0)),
