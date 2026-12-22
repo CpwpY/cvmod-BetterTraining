@@ -99,6 +99,13 @@ var _serve_tossed := false
 var _serve_jumped := false
 
 
+## 0.72.10 完美拦网成功后的 0.6s dig 锁；旧版无此方法时恒为 false。
+func _dig_locked(ball) -> bool:
+	return ball != null and is_instance_valid(ball) \
+		and ball.has_method("is_perfect_block_dig_locked") \
+		and bool(ball.is_perfect_block_dig_locked())
+
+
 func _ready() -> void:
 	_traj = load(get_script().resource_path.get_base_dir().path_join("Trajectory.gd"))
 	_debug = OS.get_environment("CV_BT_DEBUG") == "1"
@@ -353,7 +360,7 @@ func _serve_tick(ball) -> bool:
 		_serve_jumped = false
 		var base_x: float = side * maxf(1050.0, float(srv.self_ground_size) + 100.0)
 		_move_to(srv, base_x, false)
-		if srv.is_on_floor() and float(srv.web_dis) >= float(srv.self_ground_size) + 20.0 and srv.is_reaction_over:
+		if srv.is_on_floor() and float(srv.web_dis) >= float(srv.self_ground_size) + 20.0 and srv.is_reaction_over and not _dig_locked(ball):
 			# 原版 service() 在抛球前把攻击范围拉到最大，否则抛球后球离开 atk_area，can_spike 永远 false。
 			srv.atk_area.range = srv.atk_area.max_range
 			srv.dig_rpc(DIG_ATK)
@@ -761,7 +768,7 @@ func _do_receive(ball) -> void:
 			print("[BT-Director] block-cover jump f=", frame_now, " p=", _receiver.player_name, " ball=", ball.global_position, " h=", h_now)
 	# 原版接发要等 reaction_times（0.6s）；非发球第一触/拦网/parry 原版 Apocalypse 可立即处理。
 	if not _receiver.is_hit and _receiver.is_in_atk_area and _receiver.is_ball_in_area and not _receiver.is_dig_cd \
-			and (not bool(ball.is_service) or _react_ready()):
+			and (not bool(ball.is_service) or _react_ready()) and not _dig_locked(ball):
 		_first_touch(ball)
 
 
@@ -1180,7 +1187,7 @@ func _do_set(ball) -> void:
 				_setter.jump(float(_setter.jump_force) * clampf(set_above / 420.0, 0.45, 1.0))
 
 	if _setter.is_in_atk_area and _setter.is_ball_in_area and not _setter.is_hit and not _setter.is_dig_cd \
-			and absf(float(ball.global_position.x) - float(_setter.global_position.x)) <= 60.0:
+			and absf(float(ball.global_position.x) - float(_setter.global_position.x)) <= 60.0 and not _dig_locked(ball):
 		_second_touch(ball)
 
 
