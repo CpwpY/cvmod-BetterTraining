@@ -116,6 +116,7 @@ var _opp_early_press_count := 0
 var _opp_press_reason := ""
 var _opp_in_range_seen := false
 var _opp_other_touch := false
+var _opp_perfect_touch := false
 var _defend_counted_perfect_frame := -1
 var _opp_spike_pending := false
 var _opp_spike_player = null
@@ -225,6 +226,7 @@ func _physics_process(delta: float) -> void:
 			_opp_press_reason = ""
 			_opp_in_range_seen = false
 			_opp_other_touch = false
+			_opp_perfect_touch = false
 			_prev_swing_playing = false
 			if _director != null:
 				_director.reset_for_round()
@@ -830,6 +832,7 @@ func _serve_phase_reset() -> void:
 	_opp_press_reason = ""
 	_opp_in_range_seen = false
 	_opp_other_touch = false
+	_opp_perfect_touch = false
 	_prev_swing_playing = false
 
 
@@ -1003,6 +1006,7 @@ func _reset_session_stats() -> void:
 	_reaction_total = 0.0
 	_reaction_count = 0
 	_defend_counted_perfect_frame = -1
+	_opp_perfect_touch = false
 	_reasons = {}
 	for key in REASON_KEYS:
 		_reasons[key] = 0
@@ -1137,6 +1141,7 @@ func _on_parry_success() -> void:
 		_last_parry_ms = now
 	_opp_opportunity_active = false
 	_opp_other_touch = false
+	_opp_perfect_touch = false
 	_opp_spike_pending = false
 	_toast("弹反成功 +1", Color(0.55, 1.0, 0.65))
 	_refresh_hud()
@@ -1154,12 +1159,15 @@ func _on_trainee_dig(_type: int, _is_cancel: bool, _angle: Vector2, _length: flo
 	_other_digs += 1
 	if _opp_opportunity_active:
 		_opp_other_touch = true
+		_opp_perfect_touch = false
 	_refresh_hud()
 
 
 func _on_trainee_defended() -> void:
 	if not _session_active:
 		return
+	# 这是新的防守触球：先清掉上一拍的完美拦网保护标记；若本次随后确认为完美拦网，会在回调里重新置位。
+	_opp_perfect_touch = false
 	_suppress_slowmo()
 	var ball = RoundManager.ball
 	if ball == null or bool(ball.is_service):
@@ -1182,6 +1190,9 @@ func _on_trainee_perfect_block(success: bool) -> void:
 		_protects = maxi(0, _protects - 1)
 		_defend_counted_perfect_frame = -1
 	_perfect_blocks += 1
+	if _opp_opportunity_active:
+		# 用户口径：完美拦网成功保留当前连弹（不计攻球弹反、不 +1、不清零），待球回陪练半场时结束本拍机会。
+		_opp_perfect_touch = true
 	_refresh_hud()
 
 
@@ -1202,6 +1213,7 @@ func _on_opponent_atk_force(type: int, _force, p) -> void:
 	_opp_press_reason = ""
 	_opp_in_range_seen = false
 	_opp_other_touch = false
+	_opp_perfect_touch = false
 	if _opp_opportunity_active:
 		# 上一拍机会没有结算就来了下一拍：按未弹反结束
 		if not _opp_other_touch:
@@ -1255,17 +1267,21 @@ func _update_opportunity(ball) -> void:
 			_opp_press_count = _opp_early_press_count
 			_opp_spike_pending = false
 			_opp_in_range_seen = false
+			_opp_perfect_touch = false
 		return
 
 	# 机会持续中
 	if not _opp_in_range_seen and bool(_trainee.is_in_atk_area) and bool(_trainee.is_ball_in_area):
 		_opp_in_range_seen = true
 
-	# 玩家用空摘/保护把球送回去了：这一拍机会结束，连弹中断
+	# 玩家把球送回陪练半场：完美拦网保留连弹；空摘/保护等普通接法则仍中断连弹。
 	if ball.belonging != _opp_team and float(ball.global_position.x) * float(_trainee.team_dir) > 10.0:
-		if _opp_other_touch and not _opp_opportunity_active:
-			pass
-		if _opp_other_touch:
+		if _opp_perfect_touch:
+			_opp_opportunity_active = false
+			_opp_other_touch = false
+			_opp_perfect_touch = false
+			_refresh_hud()
+		elif _opp_other_touch:
 			_opp_opportunity_active = false
 			if _combo > 0:
 				_combo = 0
@@ -1274,6 +1290,7 @@ func _update_opportunity(ball) -> void:
 		elif float(ball.global_position.x) * float(_opp_team.team_dir) < 0.0:
 			# 没碰球却回到了陪练半场（极少见，例如擦网）——本拍机会失去
 			_opp_opportunity_active = false
+			_opp_perfect_touch = false
 			if _combo > 0:
 				_combo = 0
 			_refresh_hud()
@@ -1341,6 +1358,7 @@ func _resolve_round_end() -> void:
 	if outcome == "serve_error":
 		_serve_errors += 1
 		_opp_opportunity_active = false
+		_opp_perfect_touch = false
 		_opp_spike_pending = false
 		_toast("发球失误，重发", Color(0.8, 0.85, 1.0))
 	elif outcome == "system":
@@ -1350,6 +1368,7 @@ func _resolve_round_end() -> void:
 		if _opp_opportunity_active and not _opp_other_touch:
 			_opportunities = maxi(0, _opportunities - 1)
 		_opp_opportunity_active = false
+		_opp_perfect_touch = false
 		_opp_spike_pending = false
 		_toast("陪练未续上，系统重发", Color(1.0, 0.8, 0.45))
 	else:
@@ -1364,6 +1383,7 @@ func _resolve_round_end() -> void:
 			_opp_opportunity_active = false
 		elif reason == "":
 			reason = "out"
+		_opp_perfect_touch = false
 		if not _reasons.has(reason):
 			_reasons[reason] = 0
 		_reasons[reason] = int(_reasons[reason]) + 1
