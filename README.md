@@ -1,6 +1,29 @@
 # 弹反训练（BetterTraining）
 
-给《赛博排球》加一个可以反复练弹反的训练入口：每回合由你发球，陪练队真实接发、组织、扣球，你用平扣把高速来球弹回去，HUD 实时记录连弹、成功率、反应和失误原因。作者：CPY。适配版本：0.72.10（Steam 0.72.10 隔离 headless 实测；旧版无完美拦网锁时能力检测回退）。
+给《赛博排球》加一个可以反复练弹反的训练入口：每回合由你发球，陪练队真实接发、组织、扣球，你用平扣把高速来球弹回去，HUD 实时记录连弹、成功率、反应和失误原因。作者：CPY。适配版本：**仅 0.73.0**（Steam 0.73.0 Windows headless 隔离实测；不兼容/不验证旧版）。
+
+---
+
+## 0.4.0 更新（2026-12-23，仅 0.73.0）
+
+- **仅适配 0.73.0**：0.73.0 的 Train 可直接打开新“比赛设置”（MatchSettingPanel）；本版适配新后排/拦网/完美拦网规则并明确限制不支持项。0.72.10 及更早版本不再兼容测试；旧版回退不再作为承诺（源码保留的防御式能力判断不改变本口径）。
+- **后排起跳不能扣**：0.73 用 `team.back_row_size()/is_back_row()/can_player_block()` 判定；BT 训练队 1 把真人放在首位（前排），训练队 2 只让 `can_block_by_rule()` 的前排球员担任网口攻手。`_pick_attacker_scored`、`_choose_quick_attacker`、`_choose_ft_attacker`、`_choose_attacker`、`_assign_others_back_row`、`_ensure_back_row_roles` 及 `_do_attack`/二传二触/`_begin_first_touch_attack`/`_serve_tick` 的 `atk_rpc` 均经前排校验；没有可用前排时不出手，不调用会被规则拒绝的 `atk_rpc`。
+- **后排拦网犯规 / `is_block` / `is_block_pose`**：0.73 的 `is_block = can_block_by_rule() && is_block_pose`（后排恒 false，且 `Ball.on_collide` 对后排 pose 碰高球判犯规）。BT 的拦网手 `_pick_blocker` 只选 `can_block_by_rule()` 前排；`_opponent_blockers`/`_trainee_blocking` 以 `is_block` 为准，不再把仅 pose 当有效拦网；后排球员（含 helper）移动目标限制在距网 ≥110px 的安全区，避免贴网 pose 被吹后排犯规。`back_row_line_percent` 0–100 均保留并生效；`back_row_count` 训练中限制为 **0–1**（3 人训练至少保留 2 名前排；更高值自动限为 1）。
+- **完美拦网 0.15s 锁与 Glow**：0.73 把 `PERFECT_BLOCK_DIG_LOCK_TIME` 从 0.6s 改为 **0.15s**、默认 `Glow` 描边改为 `defend.modulate=2.6→白`（0.5s 保持+0.25s 淡回，`perfect_outline` 恒 false）。BT 的 `_dig_locked` 继续动态调用 `ball.is_perfect_block_dig_locked()`，helper/Director/`_serve_tick` 锁守卫原样生效；BT 不改 `defend.modulate`/描边，HUD 仍只按信号把同帧“保护”转为独立“完美拦网”、不计弹反/不双计，0.3.8 的“成功后保留当前连弹（不清零、不 +1）”继续生效。
+- **AI 炼狱完美拦网**：0.73 新增 `ActionNode.can_perfect_block`/`_try_perfect_block_ai()`/`Player.can_open_perfect_block_ai()`（`difficult==Apocalypse && state==AI`）。BT 训练期间仍关闭陪练与 helper 的 `ActionNode.ai_enabled`（实测 5/5 关闭，退出恢复），BT 不调用 `request_perfect_block_ai()`；因此原生 AI 完美拦网不会在 BT 训练中插手，也没有把它新增为陪练主动技能（需另立玩法确认）。退出后原版 AI 按其 0.73 规则恢复。
+- **0.73 新比赛设置兼容/限制**（`BetterTraining` 监听 `Game.match_settings_changed` 并约束）：
+  - **固定 1.0**：`court_size_factor`、`net_height_factor`、`ball_size_factor`（`Trajectory.gd` 物理/落点/Solver 与站位按默认几何标定，不尝试适配可变场地/网高/球大小）。
+  - **强制关闭**：`serve_rotation=false`（本训练固定每回合由你发球；轮转换发球人会破坏流程）。
+  - **允许并生效**：`back_row_line_percent` 0–100、`back_row_count` 0–1；`match_count`/`regular_set_score`/`final_set_score` 可改，但训练中 `RoundManager.can_score_change=false` 且按 BT 自身目标（无限/连弹/回合/时长）结算，不加分、不触发比赛结束，仅保留数值。
+  - **真实设置面板**：训练中打开游戏 `MatchSettingPanel` 时，场地/网高/球大小与后排人数控件置灰只读、发球轮转禁用、后排人数上限=1，并在状态栏显示“弹反训练限制…”；通过 API 强改不支持值时自动拉回并 toast。进入训练前保存被覆盖的原值，退出/外部离开时恢复（训练中允许改的后排线/分数/可支持值保留）；面板关闭/离开训练后恢复控件可编辑与原始上限 6。
+- **0.73 其它接口/本地化**：`Player.dash()` 现返回 `BaseForce`、`jump()->bool`、`atk_rpc/atk_angle` 新增可选 `ignore_back_row_rule`（BT 保持默认不绕过规则）；BT 的 `p.dash()` 调用忽略返回值、不依赖 `ActionNode.dash_jump`。`SettingButton`/新设置面板/结算/回首页路径与 BT 自有中文 UI/`user://BetterTraining.json` 在 0.73 实测正常；`ModLoader`/`ModMarket` 加载逻辑未变。
+- **Steam 0.73.0 实测（2026-12-23，`game.exe --headless --fixed-fps 60`，D 盘专属隔离 appdata；仅 Windows headless，不是手机/真人手感）**：
+  - **默认设置 24 攻回归**（`_bt0730_features.py`）：attacks24、first_touch25、set25、helper 尝试18、完成回合5、misses5、sys1、serve_err4、无 `SCRIPT ERROR`；攻击触点中位 above104.4px、最大球速8223；退出清理 active/director=false、5/5 AI 恢复。
+  - **后排规则标准阵容**（`_bt0730_backrow*.py`，`back_row_count=1, line=50`）：team1 trainee Main 为前排(idx1/rank0)、helpers 后排；team2 仅前排 Sub 为攻手（Main rank2 后排不扣/不拦）。24 次进攻全部 `front=true`：attacks24、first_touch24、sets24、helper 尝试17、完成6回合、misses6、sys0、serve_err7、无 `SCRIPT ERROR`；reasons 仅 far6（无打飞/后排犯规）。`line=100` 再跑 8 攻全部前排、sys0。own_role=Sub 的入口/开训烟测正常（该自动脚本按 Main 习惯发球，未作为 Sub 全程实测）。
+  - **设置策略/真实面板**（`_bt0730_settings_guard.py`）：预置 court1.25/net1.2/ball1.15/rotation=true/backrow2/line50 + match_count3/11/7；开训自动限为 court1.0/net1.0/ball1.0/rotation=false/backrow1，分数保留。真实 `GameCanvs._on_menu_button_pressed()` 打开的面板中场地/网高/球大小 `editable=false`、rotation `disabled=true`、后排 `editable=false/max=1`、状态栏限制提示、line/分数仍可编辑；API 强改 1.4/1.3/1.2/rotation true/backrow2 立即拉回1.0/1.0/1.0/false/1（允许的line65/分数12/8保留）；允许改 line75/backrow1/count5/分数21/11 后保持；关闭面板 `is_stop/in_setting` 复位、控件恢复可编辑/上限6；外部退出后原值 1.25/1.2/1.15/rotation true/backrow2 恢复，训练中改的 line75/5/21/11 保留。
+  - **完美拦网/Glow/0.15s 锁**（`_bt0730_glow.py`、`_bt0730_glow_backrow.py`、`_bt0730_lock_guard.py`、`_bt0730_hud_native.py`）：真实 `Jump1`+碰撞触发原生完美拦网；默认 Glow=true，`defend.modulate` 由白→`(2.6,2.6,2.6)`→约0.75s后回白，`perfect_outline=false`，BT 未改该视觉；球锁连续 `is_perfect_block_dig_locked()=true` 后约10个物理帧（0.15–0.17s）解除。锁内 helper 不发起 dig，清锁同帧 `SecondAtker` 成功 dig；HUD 单列“完美拦网1”、`parries=0`、`protects=0`，combo2 在成功后及回球后保持2；back_row_count=1 时 trainee 在前排仍可原生完美拦网。
+  - **0.73 核心生命周期/连弹策略/回归**（`_bt0730_combo_policy.py`、`_bt0730_ui_exit.py`、`_bt0730_lock_guard.py`）：普通保护/空摘仍清零连弹、平扣弹反仍 +1、无触球回半场仍清零；home 按钮 index4 在 back(5) 前、设置选副攻开训成功并写配置、结算/再来一组统计归零、退出 `ai_enabled=6/6、state=AI 5/6、HUD/设置/结算层释放、can_score/static_team/skip_fall_delay/game_mod` 恢复；`_serve_tick` 属默认关 BT_SERVE 分支，仅静态核对。
+- **未测/已知限制**：仅 Steam 0.73.0 Windows headless；未测 Android 真机/触控/渲染/音频、真人连续弹反手感、25+2 对炼狱；旧 AI 主攻参与/二传自打/副攻失配/一触重排未改。**实验阵容（双主攻/全主攻）+ 后排规则**：标准阵容表现正常；双主攻/全主攻在后排1下未出现非法后排攻/脚本错误，但进攻转化明显偏低、系统重发多（实验阵容原有高球节奏问题被放大），本轮未调校，建议用标准阵容。`_serve_tick` 默认关未启用实测。上述限制为交付边界，默认设置（后排0、各因子1.0、无轮转、标准阵容）回归正常。
 
 ---
 
@@ -145,9 +168,9 @@
 ## 判定与实现说明
 
 - **弹反判定完全走游戏原生逻辑**：平扣命中时球 `shooter` 是对方且 `ball.speed > 2000`，就会触发游戏原本的弹反（力度 `5000000`、方向 `(team_dir, -2)`）。本 Mod 不替代判定、不改弹反数值。训练会话期间会持续把 `Game.time_scale` 拉回 1.0，屏蔽 AI 传球或弹反时触发的慢动作（暂停和结算不受影响）。
-- **完美拦网（0.72.10 原生防守技）≠ 攻球弹反**：0.72.10 把完美拦网改为空中防御时按 Jump 开 0.25s 窗（旧竖直 dash 不再开窗）；成功时球被弹回并进入 0.6s 垫球锁。它是防守成功，不会使 `cur_atk_value=5000000`，因此 HUD 单列为“完美拦网”，不计入弹反成功/普通保护，也不双计。**0.3.8 按用户拍板：完美拦网成功保留当前连弹（不清零、不 +1），球回陪练半场即结束本拍机会并继续下一球；普通保护/空摘仍清零连弹，平扣弹反仍 +1。** 锁内 BT 的 helper/陪练发垫球前会检测并等待（新代码带能力检测，旧版自动跳过）。
+- **完美拦网（0.73 原生防守技）≠ 攻球弹反**：0.73 仍是空中防御时按 Jump 开 0.25s 窗；成功时球被弹回并进入 **0.15s** 垫球锁，默认 `Glow=true` 时用 `defend.modulate=2.6→白`（0.5s+0.25s 淡回）作反馈（非 Glow 才用 `perfect_outline`）。它是防守成功，不会使 `cur_atk_value=5000000`，因此 HUD 单列为“完美拦网”，不计入弹反成功/普通保护，也不双计。**0.3.8 起按用户拍板：完美拦网成功保留当前连弹（不清零、不 +1），球回陪练半场即结束本拍机会并继续下一球；普通保护/空摘仍清零连弹，平扣弹反仍 +1。** 锁内 BT 的 helper/陪练发垫球前会检测并等待。
 - **先预演再出手**：陪练的球路解算与游戏球物理一致（步长 1/60、场上球重 1000、重力、阻力、主攻侧旋等），在球可扣到的帧用当前球状态现算方案（满力角度搜索，最多 2 个候选目标），确认不撞网、落点在界内、飞行窗口内球速仍够弹反、并且按你的移动速度能赶到；拦网/落点会参考对方站位（深区/近网/空档/最深角）与你是否在网前起跳举臂。参数参考高质量对局回放里各玩家的站位、二传高度、扣球点、落点分布、空摘率、二段跳和拦网处理；helper 预测/救援有 6 帧节流与缓存，单帧约 8–11 µs，避免手机上掉帧影响弹反。
-- **临时替换我方两人**：为了不让原版 AI 抢你的练习球，我方队友的 ActionNode AI 会关闭，由 Mod 控制他们站远一点、只在你不能接时补位。离开训练后恢复原版队友与状态。
+- **临时替换我方两人**：为了不让原版 AI 抢你的练习球，我方队友与对方三人的 ActionNode AI 都会关闭（因此 0.73 新增的 Apocalypse AI 完美拦网不会在训练中触发；BT 不调用 `request_perfect_block_ai`），由 Mod 控制他们；离开训练后恢复原版 AI/状态（由原版 AI 按 0.73 规则接管）。
 - **不改正式数据**：训练期间关闭加分、不写正式存档、不影响联机；退出训练会恢复测速时改动的全局状态（计分、发球人、跳过落地等待、游戏模式、对手 AI 等）。
 - **单机 Train**：本训练只在单机 Train 状态生效；0.70 新增的在线主机延迟补偿、客机本地物理与训练无关。若以后扩展联机训练需要重新校准。
 
@@ -155,14 +178,17 @@
 
 ## 兼容性与已知限制
 
-- 适配 **0.72.10**（Steam 0.72.10 隔离 headless 实测；仅 Windows 无头，不等同手机实机）；0.72.10 之前版本通过能力检测回退，本轮只做 0.69.4 headless 旧版烟测，未逐个重跑 0.70–0.72.9。
+- 仅适配 **0.73.0**（Steam 0.73.0 Windows headless 隔离实测；不等同手机实机/真人手感）；**不兼容、不验证旧版**（0.72.10 及更早不再作为支持目标；源码中的防御式 `has_method`/`has_signal` 不构成旧版兼容承诺）。
+- **训练内比赛设置限制（强制）**：场地/网高/球大小固定 `1.0`；`serve_rotation` 强制关闭；`back_row_count` 仅支持 `0–1`（更高自动限 1）；`back_row_line_percent` 0–100 可用；`match_count`/`regular_set_score`/`final_set_score` 可填但不参与 BT 训练计分/结束。真实设置面板会置灰/限上限并显示说明；训练前被覆盖的原值在退出时恢复，训练中允许的修改保留。
+- **后排规则边界**：标准阵容（含默认 own_role=Main 与后排线0–100）已适配并实测；后排人数≥2 因 3 人阵容至少需 2 名前排而限制为1；双主攻/全主攻等实验阵容在后排1下无非法攻/报错，但进攻转化偏低、系统重发多，未调校，不属于推荐组合。
+- **AI 炼狱完美拦网**：BT 训练内不启用原版 ActionNode，故不会由 Apocalypse AI 主动完美拦网；这不是兼容报错，而是现行训练接管设计。若要让陪练也使用原生 AI 完美拦网，需另立功能并确认平衡/统计口径。
 - 第一版仅做 **弹反训练**；定点喂球热身、接扣球、拦网、发球落点等其他科目不在本版内。
 - 没有联机训练和延迟模拟。
 - 陪练的“落点偏好”是偏好而非保证：太深或当前球位下物理上无法同时满足“落在偏好区域”和“落点附近球速 > 2000”时，会自动收近落点。
 - 训练内会屏蔽慢动作；退出训练后恢复游戏原本的慢动作表现。
 - 发球后请像正常对局一样移动、冲刺到落点前方；对手扣球速度较快，弹反按键需要有一点提前量（和游戏原本弹反一致）。
 - 第一版不显示时机条；辅助提示只显示预测落点区域和当前来球速度。
-- 0.3.8 完美拦网口径：不计入“弹反成功”，只单列“完美拦网”；成功后保留当前连弹（不改 combo 数值、不 +1），但若之后未把球送回/己方回合失误仍按原回合失误规则清零；普通保护/空摘仍中断连弹。0.6s 锁期只做等待，真实手机触控/高延迟下的体感受平台与机况影响，待真机验证。
+- 0.4.0 完美拦网口径：不计入“弹反成功”，只单列“完美拦网”；成功后保留当前连弹（不改 combo 数值、不 +1），但若之后未把球送回/己方回合失误仍按原回合失误规则清零；普通保护/空摘仍中断连弹。0.15s 锁期、Glow 视觉为原生表现，真实手机触控/高延迟/听感与渲染未测。
 
 ---
 
