@@ -24,6 +24,10 @@ const REASON_KEYS := ["early", "late", "far", "miss", "out"]
 const REASON_LABELS := {"early": "按早", "late": "按晚", "far": "没到位", "miss": "没按", "out": "打飞/未过网"}
 
 const PARRY_VALUE := 5000000.0
+## 0.73 训练设置策略：场地/网高/球大小影响 Trajectory 与站位常量；每回合必须由你发球；3 人队最多 1 名后排。
+const TRAIN_BACK_ROW_MAX := 1
+const TRAIN_BACK_ROW_SAFE_X := 110.0
+const MATCH_PANEL_NOTE := "弹反训练限制：场地/网高/球大小固定 1.0，发球轮转关闭，后排最多 1 人"
 
 var _booted := false
 var _mod_root := ""
@@ -89,6 +93,9 @@ var _trainee_team = null
 var _opp_team = null
 var _conns: Array = []
 var _saved_game := {}
+var _saved_match_overrides: Dictionary = {}
+var _settings_guard_busy := false
+var _limited_match_panel = null
 
 # ---------------- 统计 ----------------
 var _paused := false
@@ -192,6 +199,10 @@ func _process(_delta: float) -> void:
 			if _find_training_list() != null and is_instance_valid(GameCanvs) and int(GameCanvs.state) == int(GameCanvs.State.HOME):
 				_open_settings_after_home = false
 				_open_settings()
+		if _in_training_settings_context():
+			_apply_match_panel_limits()
+		else:
+			_restore_match_panel_limits()
 
 	if (_session_active or _session_finished) and not _starting and not _training_game_ok():
 		_abort_external()
@@ -286,6 +297,7 @@ func _abort_external() -> void:
 	_destroy_hud()
 	_close_summary()
 	_close_settings()
+	_restore_match_panel_limits()
 	Game.is_stop = false
 	_restore_game_state()
 	_restore_opponents_ai()
@@ -720,6 +732,7 @@ func _start_training() -> void:
 	_ensure_services()
 	_starting = true
 	_training_established = false
+	_remember_and_limit_training_match_settings()
 
 	if not Game.is_in_room and not Game.is_online_game_started and not Game.is_online:
 		# 记录需要恢复的全局状态
@@ -740,9 +753,14 @@ func _start_training() -> void:
 		await LevelManager.clear_player()
 		if OS.get_environment("CV_BT_DEBUG") == "1":
 			print(TAG, " roles own=", [_own_role], " lineup=", _lineup_roles())
-		LevelManager.load_new_player(1, "SecondAtker")
-		LevelManager.load_new_player(1, "SubAtker")
-		LevelManager.load_new_player(1, "MainAtker")
+		# 0.73 后排按队员 rank/index 划分：把真人放在 team1 首位，保证后排规则启用时你仍是前排（可平扣/完美拦网）。
+		var own_key: String = _own_role if _own_role in OWN_ROLE_KEYS else "MainAtker"
+		var t1_order: Array = [own_key]
+		for role in ["SecondAtker", "SubAtker", "MainAtker"]:
+			if not t1_order.has(role):
+				t1_order.append(role)
+		for role in t1_order:
+			LevelManager.load_new_player(1, str(role))
 		for role in _lineup_roles():
 			LevelManager.load_new_player(2, str(role))
 		if OS.get_environment("CV_BT_DEBUG") == "1":
@@ -872,6 +890,10 @@ func _dig_locked(ball) -> bool:
 func _helper_move(p, target_x: float, allow_dash: bool = true) -> void:
 	if p == null or not is_instance_valid(p):
 		return
+	if p.has_method("can_block_by_rule") and not bool(p.can_block_by_rule()):
+		# 0.73 后排 helper 不进入贴网拦网姿态区（避免地面接球时被吹后排拦网犯规）。
+		var hps: float = -float(_trainee.team_dir)
+		target_x = hps * clampf(hps * target_x, TRAIN_BACK_ROW_SAFE_X, 870.0)
 	var diff: float = target_x - p.global_position.x
 	if absf(diff) <= 8.0:
 		p.move_dir = 0
@@ -1025,6 +1047,7 @@ func _connect_signals() -> void:
 			_add_conn(p.on_atk_add_force, _on_opponent_atk_force.bind(p))
 			_add_conn(p.on_player_dig, _on_opponent_dig.bind(p))
 	_add_conn(RoundManager.on_round_change, _on_round_change)
+	_add_conn(Game.match_settings_changed, _on_game_match_settings_changed)
 
 
 func _add_conn(sig: Signal, cb: Callable) -> void:
@@ -1042,7 +1065,155 @@ func _disconnect_signals() -> void:
 	_conns.clear()
 
 
+# ============================ 0.73 训练设置策略 ============================
+
+func _in_training_settings_context() -> bool:
+	if not is_instance_valid(GameCanvs):
+		return false
+	if not (_session_active or _session_finished or _training_established or _starting):
+		return false
+	return LevelManager.is_practice_mode() or str(LevelManager.state) == "Train"
+
+
+func _training_match_policy_patch(values: Dictionary = {}) -> Dictionary:
+	var cur: Dictionary = values
+	if cur.is_empty() and is_instance_valid(Game) and Game.match_settings != null:
+		cur = Game.get_match_settings_data()
+	var patch: Dictionary = {}
+	if cur.is_empty():
+		return patch
+	# Trajectory 与训练站位按默认场地/网高/球大小标定，训练中固定为 1.0。
+	for key in ["court_size_factor", "net_height_factor", "ball_size_factor"]:
+		if not is_equal_approx(float(cur.get(key, 1.0)), 1.0):
+			patch[key] = 1.0
+	# 每回合必须由真人发球；发球轮转会换发球人并打乱训练站位。
+	if bool(cur.get("serve_rotation", false)):
+		patch["serve_rotation"] = false
+	# 3 人制训练至少保留 2 名前排（1 人接应/1 人网口攻）；更高后排人数不支持。
+	if int(cur.get("back_row_count", 0)) > TRAIN_BACK_ROW_MAX:
+		patch["back_row_count"] = TRAIN_BACK_ROW_MAX
+	return patch
+
+
+func _apply_match_policy_patch(patch: Dictionary) -> bool:
+	if patch.is_empty():
+		return false
+	_settings_guard_busy = true
+	var res = Game.apply_match_settings(patch)
+	_settings_guard_busy = false
+	var ok: bool = res is Dictionary and bool(res.get("succeed", false))
+	if OS.get_environment("CV_BT_DEBUG") == "1":
+		print(TAG, " match settings policy patch=", patch, " result=", res)
+	return ok
+
+
+func _remember_and_limit_training_match_settings() -> void:
+	_saved_match_overrides = {}
+	if not is_instance_valid(Game) or Game.match_settings == null:
+		return
+	var cur: Dictionary = Game.get_match_settings_data()
+	var patch: Dictionary = _training_match_policy_patch(cur)
+	if patch.is_empty():
+		return
+	for key in patch.keys():
+		_saved_match_overrides[key] = cur.get(key)
+	_apply_match_policy_patch(patch)
+
+
+func _restore_training_match_settings() -> void:
+	if _saved_match_overrides.is_empty():
+		return
+	var patch: Dictionary = _saved_match_overrides.duplicate()
+	_saved_match_overrides = {}
+	if not is_instance_valid(Game) or Game.match_settings == null:
+		return
+	_apply_match_policy_patch(patch)
+
+
+func _apply_train_match_policy(notify: bool) -> bool:
+	if _settings_guard_busy or not is_instance_valid(Game) or Game.match_settings == null:
+		return false
+	var patch: Dictionary = _training_match_policy_patch(Game.get_match_settings_data())
+	if patch.is_empty():
+		return false
+	var ok: bool = _apply_match_policy_patch(patch)
+	if ok and notify:
+		_toast("训练限制：场地/网高/球大小 1.0、发球轮转关、后排≤1，已自动限制", Color(1.0, 0.82, 0.48))
+	return ok
+
+
+func _on_game_match_settings_changed(_settings: Dictionary) -> void:
+	if _settings_guard_busy or not _in_training_settings_context():
+		return
+	_apply_train_match_policy(true)
+
+
+func _visible_match_panel():
+	if not is_instance_valid(GameCanvs):
+		return null
+	var panel = GameCanvs.get("_match_setting_panel")
+	if panel != null and is_instance_valid(panel) and bool(panel.get("visible")):
+		return panel
+	return null
+
+
+func _apply_match_panel_limits() -> void:
+	var panel = _visible_match_panel()
+	if panel == null:
+		_restore_match_panel_limits()
+		return
+	_limited_match_panel = panel
+	var tip := "弹反训练兼容限制（见状态栏）"
+	for prop in ["court_size_spin", "net_height_spin", "ball_size_spin"]:
+		var sp = panel.get(prop)
+		if sp != null:
+			sp.editable = false
+			sp.modulate.a = 0.55
+			sp.tooltip_text = tip
+	var rot = panel.get("rotation_check")
+	if rot != null:
+		rot.disabled = true
+		rot.modulate.a = 0.55
+		rot.tooltip_text = tip
+	var br = panel.get("back_row_spin")
+	if br != null:
+		br.max_value = float(TRAIN_BACK_ROW_MAX)
+		if float(br.value) > float(TRAIN_BACK_ROW_MAX):
+			br.value = float(TRAIN_BACK_ROW_MAX)
+		br.editable = false
+		br.modulate.a = 0.55
+		br.tooltip_text = "弹反训练最多 1 名后排（至少 2 名前排）"
+	var status = panel.get("status_label")
+	if status != null and str(status.text) == "":
+		status.text = MATCH_PANEL_NOTE
+
+
+func _restore_match_panel_limits() -> void:
+	var panel = _limited_match_panel
+	_limited_match_panel = null
+	if panel == null or not is_instance_valid(panel):
+		return
+	for prop in ["court_size_spin", "net_height_spin", "ball_size_spin", "back_row_spin"]:
+		var sp = panel.get(prop)
+		if sp != null:
+			sp.modulate.a = 1.0
+			sp.tooltip_text = ""
+	var rot = panel.get("rotation_check")
+	if rot != null:
+		rot.modulate.a = 1.0
+		rot.tooltip_text = ""
+	var br = panel.get("back_row_spin")
+	if br != null:
+		br.max_value = 6.0
+	var status = panel.get("status_label")
+	if status != null and str(status.text) == MATCH_PANEL_NOTE:
+		status.text = ""
+	if panel.has_method("_refresh_permissions"):
+		panel.call("_refresh_permissions")
+
+
 func _restore_game_state() -> void:
+	_restore_training_match_settings()
 	if _saved_game.is_empty():
 		return
 	RoundManager.can_score_change = bool(_saved_game.get("can_score_change", true))
@@ -1089,6 +1260,7 @@ func _stop_training(go_home: bool, open_settings: bool) -> void:
 	_destroy_hud()
 	_close_summary()
 	_close_settings()
+	_restore_match_panel_limits()
 	_restore_game_state()
 	_restore_opponents_ai()
 	if was_active and go_home and is_instance_valid(GameCanvs) and Game.is_game_started:
