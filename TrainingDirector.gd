@@ -11,6 +11,8 @@ const ATK_NORMAL := 1
 const ATK_KILL := 2
 const DIG_DEFEND := 0
 const DIG_ATK := 1
+## 0.73 后排规则：BT 的 3 人队只用前排球员承担网口攻/拦；后排留在安全区防守/传球。
+const BACK_ROW_SAFE_X := 110.0
 
 var active := false
 var trainee = null
@@ -381,6 +383,7 @@ func _serve_tick(ball) -> bool:
 	if _serve_jumped and _debug and frame_now % 6 == 0:
 		print("[BT-Serve] air ", srv.player_name, " pos=", srv.global_position, " ball=", ball.global_position, " can_spike=", srv.can_spike, " atk=", srv.can_atk, " spike=", srv.is_in_spike_area, " anim=", srv.animation_player.is_playing(), " vy=", ball.velocity.y)
 	if _serve_jumped and srv.can_spike and not srv.animation_player.is_playing() \
+			and _can_call_near_net_attack(srv) \
 			and -float(ball.global_position.y) > float(Game.web_height) + 60.0 \
 			and absf(float(ball.global_position.x) - float(srv.global_position.x)) < 130.0 \
 			and float(ball.velocity.y) > -260.0:
@@ -452,6 +455,9 @@ func _predict_landing_x(ball) -> float:
 func _move_to(p, target_x: float, allow_dash: bool = true) -> void:
 	if p == null or not is_instance_valid(p):
 		return
+	if _back_row_rules_on() and team.is_back_row(p):
+		# 后排球员不进入贴网“拦网姿态区”，避免 helper/陪练在网口碰到对方高球被吹后排拦网犯规。
+		target_x = side * clampf(side * target_x, BACK_ROW_SAFE_X, 870.0)
 	var diff: float = target_x - p.global_position.x
 	if absf(diff) <= 8.0:
 		p.move_dir = 0
@@ -571,6 +577,8 @@ func _pick_blocker() -> void:
 	var best_score := INF
 	for p in opponents:
 		if not is_instance_valid(p):
+			continue
+		if not bool(p.can_block_by_rule()):
 			continue
 		var score: float = absf(p.global_position.x) * 0.5
 		if str(p.player_name) == "SubAtker":
@@ -747,6 +755,7 @@ func _do_receive(ball) -> void:
 			and speed_now >= 2000.0 and h_now >= 70.0 and h_now <= 260.0 \
 			and absf(float(_receiver.global_position.x)) <= 280.0 \
 			and absf(float(ball.global_position.x)) <= 300.0 \
+			and _can_call_near_net_attack(_receiver) \
 			and _receiver.can_spike and _receiver.can_atk and not _receiver.is_hit \
 			and not _receiver.animation_player.is_playing():
 		_receiver.atk_rpc(ATK_NORMAL)
@@ -759,6 +768,7 @@ func _do_receive(ball) -> void:
 	# 拦回球保护（回放 own_cover：26/46 触球在空中；高速拦回 gap 仅 19–60f，地面张臂够不到）：
 	# 我方攻球被拦回时，接应若在拦回球附近且球还在网口高度，先起跳去够空中球（active_air dig）。
 	if _opp_blocked_us and _receiver != null and is_instance_valid(_receiver) \
+			and _can_call_near_net_attack(_receiver) \
 			and _receiver.is_on_floor() and _receiver.jump_cd and not _receiver.is_hit \
 			and not _receiver.animation_player.is_playing() \
 			and h_now >= 80.0 and h_now <= 420.0 \
@@ -780,6 +790,8 @@ func _choose_ft_attacker(ball, contact_x: float):
 	for p in opponents:
 		if p == null or not is_instance_valid(p) or p.is_hit or p.animation_player.is_playing():
 			continue
+		if not _can_call_near_net_attack(p):
+			continue
 		if p == ball.atker or p == _setter:
 			continue
 		var d: float = absf(float(p.global_position.x) - contact_x)
@@ -800,6 +812,9 @@ func _begin_first_touch_attack(ball, kind: String, attacker = null) -> void:
 	_ft_attack_mode = kind
 	_ft_attack_frame = Engine.get_physics_frames()
 	var atk = attacker if attacker != null and is_instance_valid(attacker) else _receiver
+	if not _can_call_near_net_attack(atk):
+		_ft_attack_mode = ""
+		return
 	_attacker = atk
 	_quick_pass = false
 	_second_atk_mode = false
@@ -900,6 +915,9 @@ func _assign_others() -> void:
 	if rest.size() == 1:
 		_attacker = rest[0]
 		return
+	if _back_row_rules_on():
+		_assign_others_back_row(rest)
+		return
 	# 二传优先 SecondAtker；它不接球时固定由它组织。
 	for p in rest:
 		if str(p.player_name) == "SecondAtker":
@@ -931,6 +949,89 @@ func _assign_others() -> void:
 			_attacker = rest[1]
 	if _attacker == _receiver:
 		_attacker = _setter
+
+
+func _back_row_rules_on() -> bool:
+	return team != null and team.back_row_size() > 0
+
+
+## 0.73 后排球员跳起后不能在前场区扣球；有 back_row_count 时 BT 只让前排球员当网口攻手。
+func _can_call_near_net_attack(p) -> bool:
+	if p == null or not is_instance_valid(p):
+		return false
+	if not _back_row_rules_on():
+		return true
+	return bool(p.can_block_by_rule())
+
+
+func _assign_others_back_row(rest: Array) -> void:
+	# 后排规则下保留一名前排攻手；二传优先从其余人（含后排）选，避免把唯一前排攻手占成二传。
+	var fronts: Array = []
+	for p in rest:
+		if p != null and is_instance_valid(p) and not p.is_hit and _can_call_near_net_attack(p):
+			fronts.append(p)
+	if fronts.is_empty():
+		return
+	var best = null
+	var best_score := -INF
+	for p in fronts:
+		var score: float = _attacker_role_weight(p) + randf() * 0.12
+		if score > best_score:
+			best_score = score
+			best = p
+	_attacker = best
+	_setter = null
+	for p in rest:
+		if p != _attacker and str(p.player_name) == "SecondAtker":
+			_setter = p
+			break
+	if _setter == null:
+		for p in rest:
+			if p != _attacker:
+				_setter = p
+				break
+
+
+func _ensure_back_row_roles(last_toucher) -> void:
+	if not _back_row_rules_on():
+		return
+	var fronts: Array = []
+	for p in opponents:
+		if p != null and is_instance_valid(p) and not p.is_hit and p != _receiver \
+				and p != last_toucher and _can_call_near_net_attack(p):
+			fronts.append(p)
+	if fronts.is_empty():
+		return
+	# 若二传恰好是唯一可用前排攻手，改让后排队友组织，把前排留给第三触。
+	if _setter != null and _setter in fronts and fronts.size() == 1:
+		var alt = null
+		var alt_score := -INF
+		for p in opponents:
+			if p == null or not is_instance_valid(p) or p == _setter or p.is_hit \
+					or p == _receiver or p == last_toucher:
+				continue
+			var sc: float = float(p.set_ball_order) * 10.0 + randf() * 0.1
+			if str(p.player_name) == "SecondAtker":
+				sc += 5.0
+			if sc > alt_score:
+				alt_score = sc
+				alt = p
+		if alt != null:
+			_setter = alt
+	var attacker_ok: bool = _attacker != null and is_instance_valid(_attacker) \
+			and _attacker != _setter and _attacker != last_toucher and _attacker != _receiver \
+			and not _attacker.is_hit and _can_call_near_net_attack(_attacker)
+	if attacker_ok:
+		return
+	_attacker = null
+	var best_score := -INF
+	for p in fronts:
+		if p == _setter:
+			continue
+		var score: float = _attacker_role_weight(p) + randf() * 0.12
+		if score > best_score:
+			best_score = score
+			_attacker = p
 
 
 func _first_touch(ball) -> void:
@@ -1078,6 +1179,8 @@ func _do_set(ball) -> void:
 		_choose_emergency_setter(last_toucher)
 	if _attacker == null or not is_instance_valid(_attacker) or _attacker == last_toucher or _attacker.is_hit:
 		_choose_attacker(last_toucher)
+	if _back_row_rules_on():
+		_ensure_back_row_roles(last_toucher)
 	if _setter == null:
 		return
 
@@ -1109,6 +1212,7 @@ func _do_set(ball) -> void:
 	# 不走起跳/挥臂窗口（二传站位不是第三触攻手的起跳位，走 _do_attack 会一直等到球落地）。
 	if _setter_attack_pending and _setter != null and is_instance_valid(_setter) \
 			and str(_setter.player_name) == "SecondAtker" and _setter != last_toucher \
+			and _can_call_near_net_attack(_setter) \
 			and not _setter.is_hit and not _setter.animation_player.is_playing() \
 			and _setter.is_in_atk_area and _setter.is_ball_in_area \
 			and -float(ball.global_position.y) > 180.0 and -float(ball.global_position.y) < 650.0:
@@ -1261,6 +1365,9 @@ func _choose_emergency_setter(last_toucher) -> void:
 			best_score = score
 			best = p
 	_setter = best
+	if _back_row_rules_on():
+		_ensure_back_row_roles(last_toucher)
+		return
 	if _attacker == _setter or _attacker == null or not is_instance_valid(_attacker) or _attacker == last_toucher:
 		_choose_attacker(last_toucher)
 
@@ -1284,7 +1391,8 @@ func _choose_attacker(last_toucher) -> void:
 	var best = _pick_attacker_scored([last_toucher, _setter])
 	if best == null:
 		for p in opponents:
-			if p != null and is_instance_valid(p) and p != last_toucher and not p.is_hit and p != _setter:
+			if p != null and is_instance_valid(p) and p != last_toucher and not p.is_hit and p != _setter \
+					and _can_call_near_net_attack(p):
 				best = p
 				break
 	_attacker = best
@@ -1310,6 +1418,8 @@ func _pick_attacker_scored(exclude: Array):
 			continue
 		if p in exclude:
 			continue
+		if not _can_call_near_net_attack(p):
+			continue
 		var t: float = absf(p.global_position.x - _attack_x) / maxf(float(p.move_speed), 1.0)
 		var score: float = _attacker_role_weight(p) - t * 0.55 + randf() * 0.18
 		if p == _receiver:
@@ -1328,6 +1438,8 @@ func _choose_quick_attacker(last_toucher):
 		if p == null or not is_instance_valid(p) or p == last_toucher or p.is_hit:
 			continue
 		if p.animation_player.is_playing():
+			continue
+		if not _can_call_near_net_attack(p):
 			continue
 		var t: float = absf(p.global_position.x - _quick_x) / maxf(float(p.move_speed), 1.0)
 		var score: float = _attacker_role_weight(p) - t * 0.8 - absf(p.global_position.x) * 0.001
@@ -1370,6 +1482,7 @@ func _do_attack(ball) -> void:
 		print("[BT-Director] attack2nd enter attacker=", (_attacker.player_name if _attacker != null and is_instance_valid(_attacker) else "null"), " setter=", (_setter.player_name if _setter != null and is_instance_valid(_setter) else "null"), " last=", (last_toucher.player_name if last_toucher != null else "null"), " hit=", ball.hit_times, " bt=", _our_touches(ball), " hitflag=", (_attacker.is_hit if _attacker != null and is_instance_valid(_attacker) else true), " anim=", (_attacker.animation_player.is_playing() if _attacker != null and is_instance_valid(_attacker) else true))
 	var setter_self_attack: bool = _second_atk_mode and _attacker != null and is_instance_valid(_attacker) and _attacker == _setter
 	if not setter_self_attack and (_attacker == null or not is_instance_valid(_attacker) or _attacker == last_toucher \
+			or not _can_call_near_net_attack(_attacker) \
 			or (_attacker == _setter and _ft_attack_mode == "" and not _second_atk_mode) \
 			or _attacker.is_hit or _attacker.animation_player.is_playing()):
 		if _second_atk_mode:
@@ -1378,6 +1491,9 @@ func _do_attack(ball) -> void:
 				or _attacker.animation_player.is_playing():
 			_choose_attacker(last_toucher)
 	if _attacker == null:
+		return
+	if not _can_call_near_net_attack(_attacker):
+		_attacker = null
 		return
 	var attacker = _attacker
 
@@ -1767,6 +1883,9 @@ func _opponent_blockers(ball) -> Array:
 	for p in _opponents():
 		if not is_instance_valid(p):
 			continue
+		# 0.73：is_block = can_block_by_rule() && is_block_pose；后排举手只是犯规，不算有效拦网手。
+		if not bool(p.is_block):
+			continue
 		if absf(float(p.global_position.x)) > 300.0:
 			continue
 		if not p.is_defend:
@@ -1862,12 +1981,14 @@ func _trainee_blocking(ball) -> bool:
 		return false
 	if not trainee.is_defend:
 		return false
-	# 在网前起跳、手臂举高（is_block）才算有效拦网
+	# 0.73：is_block 已由 can_block_by_rule() 门控（后排恒 false）并包含 is_block_pose；只看有效拦网。
+	if not bool(trainee.is_block):
+		return false
 	if absf(trainee.global_position.x) > 280.0:
 		return false
 	if trainee.is_on_floor():
 		return false
-	return bool(trainee.is_block)
+	return true
 
 
 func _report_error(message: String) -> void:
