@@ -27,7 +27,7 @@ const PARRY_VALUE := 5000000.0
 ## 0.73 训练设置策略：场地/网高/球大小影响 Trajectory 与站位常量；每回合必须由你发球；3 人队最多 1 名后排。
 const TRAIN_BACK_ROW_MAX := 1
 const TRAIN_BACK_ROW_SAFE_X := 110.0
-const MATCH_PANEL_NOTE := "弹反训练限制：场地/网高/球大小固定 1.0，发球轮转关闭，后排最多 1 人"
+const MATCH_PANEL_NOTE := "弹反训练限制：场地/网高/球大小固定 1.0，发球轮转关闭，后排最多 1 人，弹反禁区 0%"
 
 var _booted := false
 var _mod_root := ""
@@ -592,7 +592,7 @@ func _open_settings() -> void:
 	hint_row.add_child(_chk_hints)
 
 	var tip := Label.new()
-	tip.text = "提示：基础参数里弹反门槛仍是球速 > 2000；入门来球更靠站位、节奏更慢。"
+	tip.text = "提示：当前游戏版本原生弹反门槛为球速 > %d；入门来球更靠站位、节奏更慢。" % int(_native_parry_min_speed())
 	tip.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	tip.add_theme_font_size_override("font_size", 13)
 	tip.add_theme_color_override("font_color", Color(0.62, 0.68, 0.78))
@@ -1092,6 +1092,9 @@ func _training_match_policy_patch(values: Dictionary = {}) -> Dictionary:
 	# 3 人制训练至少保留 2 名前排（1 人接应/1 人网口攻）；更高后排人数不支持。
 	if int(cur.get("back_row_count", 0)) > TRAIN_BACK_ROW_MAX:
 		patch["back_row_count"] = TRAIN_BACK_ROW_MAX
+	# 0.73.2+ 新增弹反禁区：训练期间必须为 0 才能练所有来球；0.73.1 无此键，绝不向旧版发送未知键。
+	if cur.has("no_parry_zone_percent") and int(cur.get("no_parry_zone_percent", 0)) != 0:
+		patch["no_parry_zone_percent"] = 0
 	return patch
 
 
@@ -1138,7 +1141,7 @@ func _apply_train_match_policy(notify: bool) -> bool:
 		return false
 	var ok: bool = _apply_match_policy_patch(patch)
 	if ok and notify:
-		_toast("训练限制：场地/网高/球大小 1.0、发球轮转关、后排≤1，已自动限制", Color(1.0, 0.82, 0.48))
+		_toast("训练限制：场地/网高/球大小 1.0、发球轮转关、后排≤1、弹反禁区 0%，已自动限制", Color(1.0, 0.82, 0.48))
 	return ok
 
 
@@ -1183,6 +1186,13 @@ func _apply_match_panel_limits() -> void:
 		br.editable = false
 		br.modulate.a = 0.55
 		br.tooltip_text = "弹反训练最多 1 名后排（至少 2 名前排）"
+	# 0.73.2+ 弹反禁区（0.73.1 面板没有此控件，get 返回 null 自动跳过）。
+	var np = panel.get("no_parry_zone_spin")
+	if np != null:
+		np.value = 0.0
+		np.editable = false
+		np.modulate.a = 0.55
+		np.tooltip_text = "弹反训练不启用弹反禁区（固定 0%）"
 	var status = panel.get("status_label")
 	if status != null and str(status.text) == "":
 		status.text = MATCH_PANEL_NOTE
@@ -1193,7 +1203,7 @@ func _restore_match_panel_limits() -> void:
 	_limited_match_panel = null
 	if panel == null or not is_instance_valid(panel):
 		return
-	for prop in ["court_size_spin", "net_height_spin", "ball_size_spin", "back_row_spin"]:
+	for prop in ["court_size_spin", "net_height_spin", "ball_size_spin", "back_row_spin", "no_parry_zone_spin"]:
 		var sp = panel.get(prop)
 		if sp != null:
 			sp.modulate.a = 1.0
@@ -1286,6 +1296,42 @@ func _finish_session(reason: String) -> void:
 
 # ============================ 统计与机会追踪 ============================
 
+func _native_parry_min_speed() -> float:
+	# 0.73.2+ 原生 Player.PARRY_MIN_BALL_SPEED=2000；0.73.1 及更早为旧阈值 1500。用脚本常量表探测，避免旧版缺常量导致编译错误。
+	var scr = null
+	if _trainee != null and is_instance_valid(_trainee):
+		scr = _trainee.get_script()
+	if scr == null:
+		scr = load("res://Unit/Player/player.gd")
+	if scr != null:
+		var constants: Dictionary = scr.get_script_constant_map()
+		if constants.has("PARRY_MIN_BALL_SPEED"):
+			return float(constants["PARRY_MIN_BALL_SPEED"])
+	return 1500.0
+
+
+func _trainee_parry_state(ball) -> Dictionary:
+	var threshold: float = _native_parry_min_speed()
+	var state := {"parry_ball": false, "forbidden": false, "threshold": threshold}
+	if _trainee == null or not is_instance_valid(_trainee) or ball == null or not is_instance_valid(ball):
+		return state
+	if _trainee.has_method("is_parry_ball"):
+		var pb: bool = bool(_trainee.is_parry_ball(ball))
+		state["parry_ball"] = pb
+		if pb and _trainee.has_method("is_parry_forbidden"):
+			state["forbidden"] = bool(_trainee.is_parry_forbidden(ball))
+		return state
+	# 0.73.1 及更早：原生 atk_add_force 的旧判定为对手击球且 ball.speed > 1500；没有弹反禁区。
+	var shooter_ok: bool = ball.shooter != null and is_instance_valid(ball.shooter) and ball.shooter.team != _trainee.team
+	state["parry_ball"] = shooter_ok and float(ball.speed) > 1500.0
+	return state
+
+
+func _trainee_can_native_parry(ball) -> bool:
+	var state: Dictionary = _trainee_parry_state(ball)
+	return bool(state.get("parry_ball", false)) and not bool(state.get("forbidden", false))
+
+
 func _on_trainee_atk_force(_type: int, _force) -> void:
 	if not _session_active:
 		return
@@ -1293,6 +1339,8 @@ func _on_trainee_atk_force(_type: int, _force) -> void:
 	if _trainee == null or not is_instance_valid(_trainee):
 		return
 	var value := float(_trainee.cur_atk_value)
+	# 只认原生真正进入弹反分支后的 5000000 哨兵：0.73.2 在速度不足（普通击球）或禁区内（提前 return，不发射本信号）都不会置该值。
+	# 不能在信号回调里复查球速：原生弹反分支已把 ball.velocity 清零，速度门槛必须在攻击前判断（机会/提示/导演出手处）。
 	if absf(value - PARRY_VALUE) < 1.0:
 		_on_parry_success()
 
@@ -1431,7 +1479,7 @@ func _update_opportunity(ball) -> void:
 	if not _opp_opportunity_active:
 		if _opp_spike_pending and ball.belonging == _opp_team and int(ball.hit_times) >= 3 \
 				and ball.shooter != null and ball.shooter.team == _opp_team \
-				and ball.speed > 2000.0 and not bool(ball.is_falled) \
+				and _trainee_can_native_parry(ball) and not bool(ball.is_falled) \
 				and float(ball.global_position.x) * (-float(_trainee.team_dir)) > 0.0:
 			_opp_opportunity_active = true
 			_opportunities += 1
@@ -1606,7 +1654,15 @@ func _update_hint(ball) -> void:
 			zone = "中场"
 		else:
 			zone = "底线"
-		_lbl_hint.text = "来球 %d ｜ 落点：%s" % [int(ball.speed), zone]
+		var parry_state: Dictionary = _trainee_parry_state(ball)
+		var parry_suffix := ""
+		if bool(parry_state.get("forbidden", false)):
+			parry_suffix = " ｜ 不可弹反（禁区内）"
+		elif not bool(parry_state.get("parry_ball", false)):
+			parry_suffix = " ｜ 不可弹反（球速需 > %d）" % int(parry_state.get("threshold", 2000.0))
+		else:
+			parry_suffix = " ｜ 可弹反"
+		_lbl_hint.text = "来球 %d ｜ 落点：%s%s" % [int(ball.speed), zone, parry_suffix]
 	elif ball.belonging == _trainee_team and not bool(ball.is_service):
 		_hint_pred_counter = 0
 		_lbl_hint.text = "弹反成功会把球慢慢弹回去；球留在己方时可直接扣或空摘"
