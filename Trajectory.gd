@@ -523,8 +523,9 @@ static func solve_spike(player, ball, target_x: float, style: String = "flat", o
 
 
 ## 判断一条扣球轨迹是否满足“玩家可弹反”条件：
-## 不撞网、落在玩家半场界内、球在玩家半场时有某一刻速度 > 2000 且玩家跑得到。
-static func parry_window_ok(res: Dictionary, samples: Array, trainee_x: float, trainee_range: float, team_dir: float) -> bool:
+## 不撞网、落在玩家半场界内、球在玩家半场时有某一刻速度达到 need_speed 且玩家跑得到。
+## need_speed 由调用方按当前游戏原生门槛+余量传入（0.73.2 为 2050；0.73.1 旧门槛 1500+50=1550）。
+static func parry_window_ok(res: Dictionary, samples: Array, trainee_x: float, trainee_range: float, team_dir: float, need_speed: float = 2050.0) -> bool:
 	if res.is_empty() or bool(res.get("hit_net", false)):
 		return false
 	var lx = res.get("landing_x", NAN)
@@ -533,7 +534,6 @@ static func parry_window_ok(res: Dictionary, samples: Array, trainee_x: float, t
 	# team_dir 属于陪练方：陪练 team2 的 team_dir 为 -1，玩家半场在 x<0
 	if float(lx) * team_dir < 30.0 or absf(float(lx)) > 885.0:
 		return false
-	var need_speed := 2050.0
 	for s in samples:
 		var t: float = float(s[0])
 		var x: float = float(s[1])
