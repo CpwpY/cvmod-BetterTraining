@@ -752,7 +752,7 @@ func _do_receive(ball) -> void:
 	# 高球（h>260）不做（会变成 over_parry，回放胜率仅 8.3%）；快球未进拍击区继续 dig。
 	if _parry_enabled and not bool(ball.is_service) and not _opp_blocked_us and src_opp \
 			and frame_now >= _parry_cd_until and int(ball.hit_times) >= 2 \
-			and speed_now >= 2000.0 and h_now >= 70.0 and h_now <= 260.0 \
+			and _native_parry_allowed(_receiver, ball) and h_now >= 70.0 and h_now <= 260.0 \
 			and absf(float(_receiver.global_position.x)) <= 280.0 \
 			and absf(float(ball.global_position.x)) <= 300.0 \
 			and _can_call_near_net_attack(_receiver) \
@@ -962,6 +962,48 @@ func _can_call_near_net_attack(p) -> bool:
 	if not _back_row_rules_on():
 		return true
 	return bool(p.can_block_by_rule())
+
+
+func _native_parry_min_speed() -> float:
+	# 0.73.2+ Player.PARRY_MIN_BALL_SPEED=2000；0.73.1 旧阈值=1500。从实际脚本常量探测，不直接引用旧版不存在的常量。
+	var sample = null
+	if _receiver != null and is_instance_valid(_receiver):
+		sample = _receiver
+	elif trainee != null and is_instance_valid(trainee):
+		sample = trainee
+	elif not opponents.is_empty() and is_instance_valid(opponents[0]):
+		sample = opponents[0]
+	if sample != null:
+		var scr = sample.get_script()
+		if scr != null:
+			var constants: Dictionary = scr.get_script_constant_map()
+			if constants.has("PARRY_MIN_BALL_SPEED"):
+				return float(constants["PARRY_MIN_BALL_SPEED"])
+	return 1500.0
+
+
+func _native_parry_allowed(p, ball) -> bool:
+	if p == null or not is_instance_valid(p) or ball == null or not is_instance_valid(ball):
+		return false
+	if p.has_method("is_parry_ball"):
+		if not bool(p.is_parry_ball(ball)):
+			return false
+		if p.has_method("is_parry_forbidden") and bool(p.is_parry_forbidden(ball)):
+			return false
+		return true
+	# 0.73.1 及更早：旧判定为对手击球且球速 > 1500，无弹反禁区。
+	return ball.shooter != null and is_instance_valid(ball.shooter) \
+			and ball.shooter.team != p.team and float(ball.speed) > 1500.0
+
+
+func _trainee_zone_forbidden() -> bool:
+	if trainee == null or not is_instance_valid(trainee):
+		return false
+	if not trainee.has_method("is_parry_forbidden"):
+		return false
+	if trainee.team != null and trainee.team.has_method("is_in_no_parry_zone"):
+		return bool(trainee.team.is_in_no_parry_zone(trainee))
+	return false
 
 
 func _assign_others_back_row(rest: Array) -> void:
@@ -1916,6 +1958,9 @@ func _attack_opts(style: String) -> Dictionary:
 func _custom_spike_valid(attacker, ball, sol: Dictionary, trainee_x: float, blocking: bool = false) -> bool:
 	if not bool(sol.get("ok", false)):
 		return false
+	if _trainee_zone_forbidden():
+		return false
+	var need_speed: float = _native_parry_min_speed() + 50.0
 	if blocking:
 		# 玩家正在拦网时，不要求球飞到他当前位置附近（他在网前跳着），
 		# 只要过网、落在对方界内、球速仍够弹反练习即可。
@@ -1926,13 +1971,13 @@ func _custom_spike_valid(attacker, ball, sol: Dictionary, trainee_x: float, bloc
 			return false
 		if float(lx) * team_dir < 30.0 or absf(float(lx)) > 885.0:
 			return false
-		return float(sol.get("landing_speed", 0.0)) >= 1900.0
+		return float(sol.get("landing_speed", 0.0)) >= need_speed
 	var samples: Array = sol.get("samples", [])
 	var res: Dictionary = sol.get("res", {})
 	if res.is_empty() or samples.is_empty():
 		return false
 	var reach: float = float(trainee.base_atk_range) + 19.9
-	return bool(_traj.parry_window_ok(res, samples, trainee_x, reach, team_dir))
+	return bool(_traj.parry_window_ok(res, samples, trainee_x, reach, team_dir, need_speed))
 
 
 func _desired_target_x(trainee_x: float) -> float:
